@@ -66,14 +66,19 @@ interface PhoneCallModalProps {
   isTyping: boolean;
   onSendMessage?: (text: string) => void;
   isPlayingVoice: boolean;
+  isSynthesizingVoice?: boolean;
   currentVoiceSentence: string;
   selectedVoice: string;
   onChangeVoice: (voice: string) => void;
   stopVoice: () => void;
+  onInterrupt?: () => void;
   onSpeakText?: (text: string) => void;
   getVoiceVolume: () => number;
   isListening?: boolean;
   isUserSpeaking?: boolean;
+  isTranscribing?: boolean;
+  isMuted?: boolean;
+  onToggleMute?: () => void;
   userTranscript?: string;
   micPermission?: MicPermissionState;
   errorMessage?: string | null;
@@ -88,18 +93,22 @@ interface PhoneCallModalProps {
 export default function PhoneCallModal({
   isOpen,
   onClose,
-  messages,
   isStreaming,
   isTyping,
   isPlayingVoice,
+  isSynthesizingVoice = false,
   currentVoiceSentence,
   selectedVoice,
   onChangeVoice,
   stopVoice,
+  onInterrupt,
   getVoiceVolume,
   unlockAudio,
   isListening = false,
   isUserSpeaking = false,
+  isTranscribing = false,
+  isMuted: controlledMuted,
+  onToggleMute,
   userTranscript = "",
   micPermission = "prompt",
   errorMessage = null,
@@ -109,7 +118,8 @@ export default function PhoneCallModal({
   submitTranscript,
   getMicVolume,
 }: PhoneCallModalProps) {
-  const [isMuted, setIsMuted] = useState(false);
+  const [internalMuted, setInternalMuted] = useState(false);
+  const isMuted = controlledMuted ?? internalMuted;
   const [showVoiceSelect, setShowVoiceSelect] = useState(false);
   const [showCaptions, setShowCaptions] = useState(true);
   const [callDuration, setCallDuration] = useState(0);
@@ -119,11 +129,11 @@ export default function PhoneCallModal({
   const durationTimerRef = useRef<NodeJS.Timeout | null>(null);
   const previewAudioRef = useRef<HTMLAudioElement | null>(null);
 
-  // Manage call connection & timer lifecycle
+  // Manage call connection & timer lifecycle (mic start is owned by caller on user gesture)
   useEffect(() => {
     if (isOpen) {
       unlockAudio?.();
-      setIsMuted(false);
+      setInternalMuted(false);
       setCallDuration(0);
       setCallStatus("connecting");
 
@@ -136,11 +146,6 @@ export default function PhoneCallModal({
       durationTimerRef.current = setInterval(() => {
         setCallDuration((prev) => prev + 1);
       }, 1000);
-
-      // Start microphone for the call
-      if (micPermission === "granted" || micPermission === "prompt") {
-        startListening?.();
-      }
 
       return () => {
         clearTimeout(connTimer);
@@ -162,6 +167,7 @@ export default function PhoneCallModal({
       setPreviewingVoice(null);
       setShowVoiceSelect(false);
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen]);
 
   // Format call duration MM:SS
@@ -171,25 +177,47 @@ export default function PhoneCallModal({
     return `${mins.toString().padStart(2, "0")}:${secs.toString().padStart(2, "0")}`;
   };
 
+  const isBusyResponding = isTyping || isStreaming || isSynthesizingVoice;
+
   // Determine active aura visual state
   let auraState: AuraState = "idle";
   if (isPlayingVoice) {
     auraState = "speaking";
-  } else if (isTyping || isStreaming) {
+  } else if (isBusyResponding || isTranscribing) {
     auraState = "thinking";
   } else if (isUserSpeaking || isListening) {
     auraState = "listening";
   }
 
-  // Handle tap anywhere on background/aura to interrupt Samantha or wake mic
+  // Handle tap anywhere on background/aura to interrupt or wake mic
   const handleTapToInterrupt = useCallback(() => {
     unlockAudio?.();
-    if (isPlayingVoice) {
-      stopVoice();
+    if (isPlayingVoice || isBusyResponding) {
+      if (onInterrupt) {
+        onInterrupt();
+      } else {
+        stopVoice();
+      }
     } else if (!isListening && !isMuted) {
       startListening?.();
     }
-  }, [unlockAudio, isPlayingVoice, stopVoice, isListening, isMuted, startListening]);
+  }, [unlockAudio, isPlayingVoice, isBusyResponding, onInterrupt, stopVoice, isListening, isMuted, startListening]);
+
+  const toggleMute = useCallback(() => {
+    if (onToggleMute) {
+      onToggleMute();
+      return;
+    }
+    setInternalMuted((prev) => {
+      const next = !prev;
+      if (next) {
+        stopListening?.();
+      } else {
+        startListening?.();
+      }
+      return next;
+    });
+  }, [onToggleMute, startListening, stopListening]);
 
   // Keyboard shortcuts: Escape to end call, Space to mute/unmute or interrupt
   useEffect(() => {
@@ -201,12 +229,12 @@ export default function PhoneCallModal({
         onClose();
       } else if (e.key === " " && document.activeElement?.tagName !== "INPUT") {
         e.preventDefault();
-        if (isPlayingVoice) {
+        if (isPlayingVoice || isBusyResponding) {
           handleTapToInterrupt();
         } else {
           toggleMute();
         }
-      } else if (e.key === "Enter" && userTranscript.trim() && document.activeElement?.tagName !== "INPUT") {
+      } else if (e.key === "Enter" && isUserSpeaking && document.activeElement?.tagName !== "INPUT") {
         e.preventDefault();
         submitTranscript?.();
       }
@@ -214,19 +242,7 @@ export default function PhoneCallModal({
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [isOpen, onClose, isPlayingVoice, handleTapToInterrupt, userTranscript, submitTranscript]);
-
-  const toggleMute = useCallback(() => {
-    setIsMuted((prev) => {
-      const next = !prev;
-      if (next) {
-        stopListening?.();
-      } else {
-        startListening?.();
-      }
-      return next;
-    });
-  }, [startListening, stopListening]);
+  }, [isOpen, onClose, isPlayingVoice, isBusyResponding, handleTapToInterrupt, toggleMute, isUserSpeaking, submitTranscript]);
 
 
   const handleSelectVoice = useCallback(
@@ -320,13 +336,13 @@ export default function PhoneCallModal({
         className="relative z-10 flex items-center justify-between px-5 pt-6 pb-2 sm:px-10 sm:pt-8"
         onClick={(e) => e.stopPropagation()}
       >
-        {/* Left: Minimize / Return to Chat timeline */}
+        {/* Left: End call & return to chat */}
         <button
           type="button"
           onClick={onClose}
           className="flex h-10 w-10 items-center justify-center rounded-full bg-white/5 border border-white/10 text-white/70 hover:bg-white/10 hover:text-white transition-all active:scale-95"
-          title="Minimize call to chat (Esc)"
-          aria-label="Minimize call"
+          title="End call & return to chat (Esc)"
+          aria-label="End call and return to chat"
         >
           <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" className="h-5 w-5">
             <path fillRule="evenodd" d="M12.79 5.23a.75.75 0 01-.02 1.06L8.832 10l3.938 3.71a.75.75 0 11-1.04 1.08l-4.5-4.25a.75.75 0 010-1.08l4.5-4.25a.75.75 0 011.06.02z" clipRule="evenodd" />
@@ -352,7 +368,9 @@ export default function PhoneCallModal({
                 <span className="text-[#E06D53]/90 font-medium">
                   {isPlayingVoice
                     ? "speaking"
-                    : isTyping || isStreaming
+                    : isTranscribing
+                    ? "hearing you…"
+                    : isBusyResponding
                     ? "thinking"
                     : isMuted
                     ? "muted"
@@ -437,6 +455,17 @@ export default function PhoneCallModal({
           </div>
         )}
 
+        {/* Error notice (mic unsupported / STT failure) */}
+        {errorMessage && micPermission !== "denied" && (
+          <div
+            role="alert"
+            className="mb-4 max-w-sm rounded-2xl bg-rose-950/40 border border-rose-500/30 px-4 py-3 text-center text-xs text-rose-200 backdrop-blur-md"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <p className="text-[11px] text-rose-200/90">{errorMessage}</p>
+          </div>
+        )}
+
         {/* The Iconic Breathing Audio Aura */}
         <div
           className="relative my-2 sm:my-4 cursor-pointer active:scale-95 transition-transform duration-300"
@@ -455,13 +484,28 @@ export default function PhoneCallModal({
         {showCaptions && (
           <div className="mt-3 min-h-[90px] max-w-md w-full text-center flex flex-col items-center justify-center px-4">
             {isPlayingVoice ? (
-              <p className="text-base sm:text-lg font-light text-white/95 leading-relaxed italic animate-in fade-in font-serif">
+              <p className="text-base sm:text-lg font-light text-white/95 leading-relaxed italic font-serif">
                 “{currentVoiceSentence}”
               </p>
-            ) : userTranscript ? (
-              <div className="animate-in fade-in flex flex-col items-center gap-2">
-                <p className="text-base sm:text-lg font-normal text-[#F2B5A5] leading-relaxed">
-                  “{userTranscript}”
+            ) : isTranscribing ? (
+              <p className="text-sm sm:text-base font-light text-[#F2B5A5]/80 leading-relaxed animate-pulse">
+                transcribing what you said…
+              </p>
+            ) : isBusyResponding ? (
+              <div className="flex flex-col items-center gap-1.5">
+                {userTranscript && (
+                  <p className="text-xs sm:text-sm font-light text-white/45 leading-relaxed">
+                    “{userTranscript}”
+                  </p>
+                )}
+                <p className="text-xs sm:text-sm font-light text-[#E0856E]/80 tracking-wide animate-pulse">
+                  thinking…
+                </p>
+              </div>
+            ) : isUserSpeaking ? (
+              <div className="flex flex-col items-center gap-2">
+                <p className="text-base sm:text-lg font-normal text-[#F2B5A5] leading-relaxed animate-pulse">
+                  listening to you…
                 </p>
                 <button
                   type="button"
@@ -474,15 +518,9 @@ export default function PhoneCallModal({
                   Send ↵
                 </button>
               </div>
-            ) : isUserSpeaking ? (
-              <div className="flex flex-col items-center gap-1.5 animate-in fade-in">
-                <p className="text-base sm:text-lg font-normal text-[#F2B5A5] leading-relaxed animate-pulse">
-                  listening to you…
-                </p>
-              </div>
             ) : isListening && !isMuted ? (
               <p className="text-xs sm:text-sm font-light text-white/40 tracking-wide">
-                speak freely · Samantha is listening
+                speak freely · listening
               </p>
             ) : isMuted ? (
               <p className="text-xs sm:text-sm font-light text-rose-300/60 tracking-wide">
@@ -625,7 +663,7 @@ export default function PhoneCallModal({
             <div className="flex items-center justify-between pb-3 border-b border-white/10">
               <div>
                 <h2 className="text-base font-semibold text-white tracking-wide">
-                  Samantha's Voice
+                  Samantha&apos;s Voice
                 </h2>
                 <p className="text-xs text-white/50 mt-0.5">
                   Tap any voice to select for the call

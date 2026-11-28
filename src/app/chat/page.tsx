@@ -504,8 +504,15 @@ export default function ChatPage() {
   // ── Conversation mode ──
   const [conversationMode, setConversationMode] = useState<ConversationMode>("default");
 
-  // ── Retry state — stores the last failed user message for retry ──
-  const [retryContent, setRetryContent] = useState<{ content: string; image?: string } | null>(null);
+  // ── Retry state — stores the last failed user turn for deduped retry ──
+  const [retryContent, setRetryContent] = useState<{
+    content: string;
+    image?: string;
+    replyTo?: Message["replyTo"];
+    voiceNoteMeta?: VoiceNoteMeta;
+    voiceEmotion?: VoiceEmotion;
+    existingUserMessage?: Message;
+  } | null>(null);
 
   // ── Reply/quote state — the message being replied to ──
   const [replyingTo, setReplyingTo] = useState<Message["replyTo"] | null>(null);
@@ -526,13 +533,19 @@ export default function ChatPage() {
     earbudOpenRef.current = earbudOpen;
   }, [earbudOpen]);
 
+  // Controlled mute state — shared with voicePlayer.onPlaybackEnd so HER finishing
+  // a sentence never silently unmutes a user who muted themselves.
+  const [isCallMuted, setIsCallMuted] = useState(false);
+  const isCallMutedRef = useRef(false);
+  const callGreetingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
   const [speakingMessageId, setSpeakingMessageId] = useState<string | null>(null);
 
   const voicePlayer = useVoicePlayer({
     onPlaybackEnd: () => {
       setSpeakingMessageId(null);
-      // When Samantha finishes speaking during a call, ensure microphone is listening for user's reply
-      if (earbudOpenRef.current && speechRecRef.current) {
+      // Only resume listening if still in call AND user hasn't muted the mic
+      if (earbudOpenRef.current && !isCallMutedRef.current && speechRecRef.current) {
         speechRecRef.current.startListening();
       }
     },
@@ -553,8 +566,10 @@ export default function ChatPage() {
       handleSendVoiceMessageRef.current(text, emotion);
     },
     onSpeechStart: () => {
-      // Only stop HER if she is actively speaking and not in muted grace period
-      if (voicePlayerRef.current.isPlaying) {
+      // Barge-in: stop both active TTS playback and any in-flight LLM stream so old sentences don't resume
+      if (voicePlayerRef.current.isPlaying || voicePlayerRef.current.isSynthesizing || abortRef.current) {
+        abortRef.current?.abort();
+        abortRef.current = null;
         voicePlayerRef.current.stopSpeaking();
         setSpeakingMessageId(null);
       }
@@ -563,27 +578,72 @@ export default function ChatPage() {
   const speechRecRef = useRef(speechRec);
   speechRecRef.current = speechRec;
 
+  const endCall = useCallback(() => {
+    if (callGreetingTimerRef.current) {
+      clearTimeout(callGreetingTimerRef.current);
+      callGreetingTimerRef.current = null;
+    }
+    earbudOpenRef.current = false;
+    isCallMutedRef.current = false;
+    setIsCallMuted(false);
+    setEarbudOpen(false);
+    abortRef.current?.abort();
+    abortRef.current = null;
+    speechRecRef.current.stopListening();
+    speechRecRef.current.clearTranscript();
+    voicePlayerRef.current.stopSpeaking();
+    setSpeakingMessageId(null);
+  }, []);
+
+  const toggleCallMute = useCallback(() => {
+    setIsCallMuted((prev) => {
+      const next = !prev;
+      isCallMutedRef.current = next;
+      if (next) {
+        speechRecRef.current.stopListening();
+      } else {
+        speechRecRef.current.startListening();
+      }
+      return next;
+    });
+  }, []);
+
+  const interruptHerInCall = useCallback(() => {
+    if (callGreetingTimerRef.current) {
+      clearTimeout(callGreetingTimerRef.current);
+      callGreetingTimerRef.current = null;
+    }
+    abortRef.current?.abort();
+    abortRef.current = null;
+    voicePlayerRef.current.stopSpeaking();
+    setSpeakingMessageId(null);
+    if (earbudOpenRef.current && !isCallMutedRef.current) {
+      speechRecRef.current.startListening();
+    }
+  }, []);
+
   const toggleEarbud = useCallback(() => {
     voicePlayer.unlockAudio();
-    setEarbudOpen((prev) => {
-      const willOpen = !prev;
-      earbudOpenRef.current = willOpen;
-      if (willOpen) {
-        speechRec.startListening();
-        if (messages.length <= 1) {
-          // Samantha greets on call pickup if starting a fresh conversation
-          const greetingText = messages[0]?.content || "Hey there. I'm right here.";
-          setTimeout(() => {
-            voicePlayer.speakText(greetingText);
-          }, 700);
+    if (earbudOpenRef.current) {
+      endCall();
+      return;
+    }
+    earbudOpenRef.current = true;
+    isCallMutedRef.current = false;
+    setIsCallMuted(false);
+    setEarbudOpen(true);
+    speechRec.startListening();
+    if (messages.length <= 1) {
+      // Greet on call pickup if starting a fresh conversation (cancelled if user hangs up early)
+      const greetingText = messages[0]?.content || "Hey there. I'm right here.";
+      callGreetingTimerRef.current = setTimeout(() => {
+        callGreetingTimerRef.current = null;
+        if (earbudOpenRef.current) {
+          voicePlayerRef.current.speakText(greetingText);
         }
-      } else {
-        speechRec.stopListening();
-        voicePlayer.stopSpeaking();
-      }
-      return willOpen;
-    });
-  }, [voicePlayer, speechRec, messages]);
+      }, 700);
+    }
+  }, [voicePlayer, speechRec, messages, endCall]);
 
   /**
    * Fire-and-forget: extract memories from a set of messages and refresh context.
@@ -770,11 +830,11 @@ export default function ChatPage() {
   }, [authLoading, isAuthenticated, user?.id]);
 
   // ── Persist whenever messages change (skip the first server render) ──
-  // Filter out in-flight placeholders (imageLoading) so they never leak to storage
+  // Filter out in-flight placeholders (imageLoading / isPlaceholder) so they never leak to storage
   // Debounced by default (300ms) — immediate on final states
   useEffect(() => {
     if (!hydrated) return;
-    const persistable = messages.filter((m) => !m.imageLoading);
+    const persistable = messages.filter((m) => !m.imageLoading && !m.isPlaceholder);
     saveMessages(persistable, !isStreaming);
   }, [messages, hydrated, isStreaming]);
 
@@ -789,6 +849,10 @@ export default function ChatPage() {
   // ── Abort cleanup on unmount — cancel any in-flight requests when navigating away ──
   useEffect(() => {
     return () => {
+      if (callGreetingTimerRef.current) {
+        clearTimeout(callGreetingTimerRef.current);
+        callGreetingTimerRef.current = null;
+      }
       abortRef.current?.abort();
       abortRef.current = null;
       autoImageAbortRef.current?.abort();
@@ -990,7 +1054,8 @@ export default function ChatPage() {
     content: string,
     image?: string,
     voiceNoteMeta?: VoiceNoteMeta,
-    voiceEmotion?: VoiceEmotion
+    voiceEmotion?: VoiceEmotion,
+    retryExistingMessage?: Message
   ) => {
     if (sendingRef.current) return;
     sendingRef.current = true;
@@ -1005,14 +1070,17 @@ export default function ChatPage() {
     // Detect vocal nuance from Earbud mode or Voice Note
     const activeEmotion = voiceEmotion || (earbudOpenRef.current ? lastDetectedVoiceEmotionRef.current : undefined);
 
-    // Add user message
-    const userMessage: Message = {
+    const isRetry = !!retryExistingMessage;
+    const currentReply = isRetry ? (retryExistingMessage.replyTo ?? null) : replyingTo;
+
+    // Reuse existing user message on retry so neither UI nor Supabase duplicates it
+    const userMessage: Message = retryExistingMessage ?? {
       id: generateId(),
       role: "user",
       content: content || (voiceNoteMeta?.isVoiceNote ? "🎙️ Voice message" : image ? "(shared a photo)" : ""),
       timestamp: Date.now(),
       ...(image ? { image } : {}),
-      ...(replyingTo ? { replyTo: { ...replyingTo } } : {}),
+      ...(currentReply ? { replyTo: { ...currentReply } } : {}),
       ...(voiceNoteMeta?.isVoiceNote ? {
         audioUrl: voiceNoteMeta.audioUrl,
         audioDuration: voiceNoteMeta.audioDuration,
@@ -1024,69 +1092,75 @@ export default function ChatPage() {
     };
 
     // Clear the reply state immediately so it doesn't linger
-    const currentReply = replyingTo;
-    setReplyingTo(null);
+    if (!isRetry) {
+      setReplyingTo(null);
+    }
 
-    // Use functional updater to avoid stale closure over `messages`
-    let updatedMessages: Message[] = [];
-    setMessages((prev) => {
-      updatedMessages = [...prev, userMessage];
-      return updatedMessages;
-    });
+    // Snapshot updatedMessages synchronously from messagesRef so downstream
+    // payload assembly never observes an empty array under React 19 batching.
+    const updatedMessages: Message[] = isRetry
+      ? messagesRef.current
+      : [...messagesRef.current, userMessage];
+    if (!isRetry) {
+      messagesRef.current = updatedMessages;
+      setMessages(updatedMessages);
+    }
     setIsTyping(true);
     // Force-scroll to show the user's new message immediately
     setForceScrollTrigger((n) => n + 1);
 
-    // ── Persist user message to Supabase ──
+    // ── Persist user message to Supabase (skip on retry — already persisted) ──
     const userId = await getEffectiveUserId();
     let convoId = activeConvoId;
 
-    // If no active conversation, create one
-    if (!convoId) {
-      convoId = await getOrCreateConversation(userId, userMessage.content).catch(() => null);
-      if (convoId) {
-        setActiveConvoId(convoId);
-        setActiveConversationId(convoId);
-        const currentGreeting = messagesRef.current[0];
-        if (currentGreeting?.id === "greeting" && currentGreeting.content) {
-          saveConversationGreeting(convoId, currentGreeting.content);
-        }
-      }
-    } else {
-      // Smart session title: update title from first real user message
-      maybeUpdateTitle(convoId, updatedMessages, userMessage.content, setConversations);
-    }
-
-    if (convoId) {
-      // Non-blocking background save for user message, image, & voice note
-      (async () => {
-        try {
-          let userImageUrl: string | undefined = image || undefined;
-          if (userImageUrl && isDataUrl(userImageUrl)) {
-            userImageUrl = await uploadDataUrlToStorage(userId, userImageUrl);
+    if (!isRetry) {
+      // If no active conversation, create one
+      if (!convoId) {
+        convoId = await getOrCreateConversation(userId, userMessage.content).catch(() => null);
+        if (convoId) {
+          setActiveConvoId(convoId);
+          setActiveConversationId(convoId);
+          const currentGreeting = messagesRef.current[0];
+          if (currentGreeting?.id === "greeting" && currentGreeting.content) {
+            saveConversationGreeting(convoId, currentGreeting.content);
           }
-
-          saveMessageToSupabase({
-            conversationId: convoId,
-            userId,
-            role: "user",
-            content: userMessage.content,
-            imageUrl: userImageUrl,
-            audioUrl: userMessage.audioUrl,
-            audioDuration: userMessage.audioDuration,
-            isVoiceNote: userMessage.isVoiceNote,
-            voiceEmotion: userMessage.voiceEmotion,
-            clientMessageId: userMessage.id,
-            ...(currentReply ? {
-              replyToId: currentReply.id,
-              replyToContent: currentReply.content,
-              replyToRole: currentReply.role,
-            } : {}),
-          }).catch(() => {});
-        } catch (err) {
-          console.warn("[Background persistence]", err);
         }
-      })();
+      } else {
+        // Smart session title: update title from first real user message
+        maybeUpdateTitle(convoId, updatedMessages, userMessage.content, setConversations);
+      }
+
+      if (convoId) {
+        // Non-blocking background save for user message, image, & voice note
+        (async () => {
+          try {
+            let userImageUrl: string | undefined = image || undefined;
+            if (userImageUrl && isDataUrl(userImageUrl)) {
+              userImageUrl = await uploadDataUrlToStorage(userId, userImageUrl);
+            }
+
+            saveMessageToSupabase({
+              conversationId: convoId,
+              userId,
+              role: "user",
+              content: userMessage.content,
+              imageUrl: userImageUrl,
+              audioUrl: userMessage.audioUrl,
+              audioDuration: userMessage.audioDuration,
+              isVoiceNote: userMessage.isVoiceNote,
+              voiceEmotion: userMessage.voiceEmotion,
+              clientMessageId: userMessage.id,
+              ...(currentReply ? {
+                replyToId: currentReply.id,
+                replyToContent: currentReply.content,
+                replyToRole: currentReply.role,
+              } : {}),
+            }).catch(() => {});
+          } catch (err) {
+            console.warn("[Background persistence]", err);
+          }
+        })();
+      }
     }
 
     // Create a stable ID for the streaming assistant message
@@ -1106,6 +1180,7 @@ export default function ChatPage() {
           role: "assistant",
           content: pickRandom(LOCAL_VISION),
           timestamp: Date.now(),
+          isPlaceholder: true,
         };
         setMessages((prev) => [...prev, herPlaceholder]);
         setForceScrollTrigger((n) => n + 1);
@@ -1134,7 +1209,7 @@ export default function ChatPage() {
         setMessages((prev) =>
           prev.map((m) =>
             m.id === herMessageId
-              ? { ...m, content: data.message, timestamp: Date.now() }
+              ? { ...m, content: data.message, isPlaceholder: false, timestamp: Date.now() }
               : m
           )
         );
@@ -1434,8 +1509,18 @@ export default function ChatPage() {
         // no manual scroll signal needed per token.
       }
 
+      // Flush any trailing multi-byte UTF-8 sequence (e.g. emojis split across chunks)
+      const trailing = decoder.decode();
+      if (trailing) {
+        fullText += trailing;
+        if (earbudOpenRef.current) {
+          voicePlayerRef.current.feedChunk(trailing);
+        }
+      }
+
       if (earbudOpenRef.current) {
         voicePlayerRef.current.finishFeeding();
+        speechRecRef.current.clearTranscript();
       }
 
       // ── Stream complete — finalize ──
@@ -1637,8 +1722,15 @@ export default function ChatPage() {
       const msg = err instanceof Error ? err.message : "something went wrong";
       setError(msg);
 
-      // Store retry info so user can try again
-      setRetryContent({ content: userMessage.content, image: image ?? undefined });
+      // Store retry info (reusing the persisted user message so retry never duplicates DB rows)
+      setRetryContent({
+        content: userMessage.content,
+        image: image ?? undefined,
+        replyTo: currentReply ?? undefined,
+        voiceNoteMeta,
+        voiceEmotion: activeEmotion,
+        existingUserMessage: userMessage,
+      });
 
       // Remove the empty/partial placeholder if stream failed
       setMessages((prev) => prev.filter((m) => m.id !== herMessageId));
@@ -1671,18 +1763,10 @@ export default function ChatPage() {
 
   const handleRetry = useCallback(() => {
     if (!retryContent || sendingRef.current) return;
-    const { content, image } = retryContent;
+    const { content, image, voiceNoteMeta, voiceEmotion, existingUserMessage } = retryContent;
     setError(null);
     setRetryContent(null);
-    // Remove the last user message (we'll re-send it)
-    setMessages((prev) => {
-      const lastUserIdx = [...prev].reverse().findIndex((m) => m.role === "user");
-      if (lastUserIdx === -1) return prev;
-      const idx = prev.length - 1 - lastUserIdx;
-      return [...prev.slice(0, idx), ...prev.slice(idx + 1)];
-    });
-    // Re-send on next microtask so setMessages has flushed
-    queueMicrotask(() => handleSend(content, image));
+    handleSend(content, image, voiceNoteMeta, voiceEmotion, existingUserMessage);
   }, [retryContent, handleSend]);
 
   // ── Reply handler — sets the quote context for the next message ──
@@ -1751,10 +1835,15 @@ export default function ChatPage() {
       )
     );
 
+    if (!isAuthenticated) {
+      // Guest/local-only session: persist via localStorage without requiring a DB row
+      return;
+    }
+
     const userId = await getEffectiveUserId();
     const result = await editMessageInDB(messageId, userId, newContent);
 
-    if (!result.ok) {
+    if (!result.ok && result.reason !== "supabase not configured") {
       console.warn(`[HER Message] EDIT REJECTED — id=${messageId} reason=${result.reason}`);
       // Roll back optimistic update
       setMessages((prev) =>
@@ -1767,7 +1856,7 @@ export default function ChatPage() {
     } else {
       console.log(`[HER Message] EDITED — id=${messageId} prevLen=${previousContent.length} newLen=${newContent.length}`);
     }
-  }, []);
+  }, [isAuthenticated]);
 
   // ── Soft-delete a user message ──
   const handleDeleteMessage = useCallback(async (messageId: string) => {
@@ -1781,10 +1870,15 @@ export default function ChatPage() {
       )
     );
 
+    if (!isAuthenticated) {
+      // Guest/local-only session: keep tombstone locally
+      return;
+    }
+
     const userId = await getEffectiveUserId();
     const result = await softDeleteMessageInDB(messageId, userId);
 
-    if (!result.ok) {
+    if (!result.ok && result.reason !== "supabase not configured") {
       console.warn(`[HER Message] DELETE REJECTED — id=${messageId} reason=${result.reason}`);
       // Roll back
       setMessages((prev) =>
@@ -1795,7 +1889,7 @@ export default function ChatPage() {
     } else {
       console.log(`[HER Message] DELETED — id=${messageId}`);
     }
-  }, []);
+  }, [isAuthenticated]);
   function mapStudioError(raw: string): string {
     const lower = raw.toLowerCase();
     if (lower.includes("api key") || lower.includes("envkey") || lower.includes("configure") || lower.includes("missing") || lower.includes("unauthorized")) {
@@ -2293,24 +2387,29 @@ export default function ChatPage() {
         onCancelReply={cancelReply}
       />
 
-      {/* Phone Call Modal — Hands-free voice call with Samantha */}
+      {/* Phone Call Modal — Hands-free voice call */}
       <PhoneCallModal
         isOpen={earbudOpen}
-        onClose={() => setEarbudOpen(false)}
+        onClose={endCall}
         messages={messages}
         isStreaming={isStreaming}
         isTyping={isTyping}
         onSendMessage={(text) => handleSend(text, undefined, undefined, lastDetectedVoiceEmotionRef.current)}
         isPlayingVoice={voicePlayer.isPlaying}
+        isSynthesizingVoice={voicePlayer.isSynthesizing}
         currentVoiceSentence={voicePlayer.currentSentence}
         selectedVoice={voicePlayer.selectedVoice}
         onChangeVoice={voicePlayer.setSelectedVoice}
         stopVoice={voicePlayer.stopSpeaking}
+        onInterrupt={interruptHerInCall}
         onSpeakText={(text) => handleSpeakMessage("replay", text)}
         getVoiceVolume={voicePlayer.getVolume}
         unlockAudio={voicePlayer.unlockAudio}
         isListening={speechRec.isListening}
         isUserSpeaking={speechRec.isUserSpeaking}
+        isTranscribing={speechRec.isTranscribing}
+        isMuted={isCallMuted}
+        onToggleMute={toggleCallMute}
         userTranscript={speechRec.transcript}
         micPermission={speechRec.micPermission}
         errorMessage={speechRec.errorMessage}

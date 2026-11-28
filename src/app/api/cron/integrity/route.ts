@@ -18,6 +18,7 @@
 
 import { NextRequest, NextResponse } from "next/server";
 import { getSupabaseClient } from "@/lib/supabase-client";
+import { verifyCronAuth } from "@/lib/api-auth";
 import { auditUser } from "@/lib/integrity/audit";
 import type {
   IntegrityConversation,
@@ -43,15 +44,10 @@ interface CandidateUser {
 }
 
 export async function GET(req: NextRequest) {
-  // ── Auth: shared cron secret ──
-  const authHeader = req.headers.get("authorization");
-  const secret =
-    authHeader?.replace("Bearer ", "") ||
-    req.headers.get("x-cron-secret") ||
-    req.nextUrl.searchParams.get("secret");
-  const expected = process.env.CRON_SECRET;
-  if (expected && secret !== expected) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  // ── Auth: shared cron secret (fails closed in production) ──
+  const cronAuth = verifyCronAuth(req);
+  if (!cronAuth.ok) {
+    return cronAuth.response;
   }
 
   const client = getSupabaseClient();

@@ -2,7 +2,7 @@
 
 import { useState, useEffect, useCallback } from "react";
 import { authFetch } from "@/lib/utils";
-import { detectUserTimezone } from "@/lib/notification-settings";
+import { detectUserTimezone, urlBase64ToUint8Array } from "@/lib/notification-settings";
 
 /**
  * NotificationSettings — Minimal settings panel for HER's notification system.
@@ -34,26 +34,55 @@ export default function NotificationSettings({
     timezone: "UTC",
   });
   const [pushEnabled, setPushEnabled] = useState(false);
+  const [permissionState, setPermissionState] = useState<NotificationPermission | "unsupported">("default");
   const [saving, setSaving] = useState(false);
   const [pushError, setPushError] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
 
-  // Load settings
-  /* eslint-disable react-hooks/set-state-in-effect -- fetches server settings + reads Notification.permission on modal open; both are external sources, not derivable. */
+  // Close on Escape key
   useEffect(() => {
     if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [open, onClose]);
+
+  // Load settings + auto-sync browser timezone if server is still UTC
+  useEffect(() => {
+    if (!open) return;
+    setPushError(null);
+    setSaveError(null);
+
     authFetch("/api/notifications/settings", {}, accessToken)
       .then((res) => res.json())
       .then((data) => {
         if (data.notifications_enabled !== undefined) {
-          setSettings(data);
+          const browserTz = detectUserTimezone();
+          const needsTzSync = (!data.timezone || data.timezone === "UTC") && browserTz !== "UTC";
+          setSettings(needsTzSync ? { ...data, timezone: browserTz } : data);
+          if (needsTzSync) {
+            authFetch(
+              "/api/notifications/settings",
+              {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ timezone: browserTz }),
+              },
+              accessToken
+            ).catch(() => {});
+          }
         }
       })
       .catch(() => {});
 
-    // Reflect real subscription state, not just OS permission. The toggle was
-    // previously based purely on Notification.permission which can be "granted"
-    // while no actual pushManager subscription exists (silent subscribe failure).
+    // Reflect real subscription state, not just OS permission.
     if ("Notification" in window && "serviceWorker" in navigator) {
+      setPermissionState(Notification.permission);
       if (Notification.permission !== "granted") {
         setPushEnabled(false);
       } else {
@@ -62,17 +91,21 @@ export default function NotificationSettings({
           .then((sub) => setPushEnabled(!!sub?.endpoint))
           .catch(() => setPushEnabled(false));
       }
+    } else {
+      setPermissionState("unsupported");
+      setPushEnabled(false);
     }
   }, [open, accessToken]);
-  /* eslint-enable react-hooks/set-state-in-effect */
 
   const save = useCallback(
     async (updates: Partial<Settings>) => {
+      const previous = settings;
       const newSettings = { ...settings, ...updates };
       setSettings(newSettings);
+      setSaveError(null);
       setSaving(true);
       try {
-        await authFetch(
+        const res = await authFetch(
           "/api/notifications/settings",
           {
             method: "POST",
@@ -81,10 +114,15 @@ export default function NotificationSettings({
           },
           accessToken
         );
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}`);
+        }
       } catch {
-        // Silent fail
+        setSettings(previous);
+        setSaveError("couldn't save settings — try again");
+      } finally {
+        setSaving(false);
       }
-      setSaving(false);
     },
     [settings, accessToken]
   );
@@ -98,8 +136,9 @@ export default function NotificationSettings({
     }
 
     const permission = await Notification.requestPermission();
+    setPermissionState(permission);
     if (permission !== "granted") {
-      setPushError("permission denied");
+      setPushError("notifications are blocked in your browser settings");
       return;
     }
 
@@ -112,9 +151,10 @@ export default function NotificationSettings({
 
     try {
       const registration = await navigator.serviceWorker.ready;
+      const applicationServerKey = urlBase64ToUint8Array(vapidKey);
       const subscription = await registration.pushManager.subscribe({
         userVisibleOnly: true,
-        applicationServerKey: vapidKey,
+        applicationServerKey,
       });
 
       const res = await authFetch(
@@ -148,11 +188,42 @@ export default function NotificationSettings({
     }
   }, [accessToken, settings.timezone, save]);
 
+  const disablePush = useCallback(async () => {
+    setPushError(null);
+    try {
+      if ("serviceWorker" in navigator) {
+        const registration = await navigator.serviceWorker.ready;
+        const sub = await registration.pushManager.getSubscription();
+        if (sub) {
+          await sub.unsubscribe().catch(() => {});
+        }
+      }
+      await authFetch(
+        "/api/notifications/settings",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ push_subscription: null }),
+        },
+        accessToken
+      );
+      setPushEnabled(false);
+    } catch {
+      setPushError("couldn't disable push — try again");
+    }
+  }, [accessToken]);
+
   if (!open) return null;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/20 backdrop-blur-sm">
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/20 backdrop-blur-sm"
+      onClick={onClose}
+    >
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="Notification settings"
         className="mx-4 w-full max-w-sm rounded-2xl bg-her-bg/95 p-6 shadow-xl backdrop-blur-lg border border-her-text-muted/10"
         onClick={(e) => e.stopPropagation()}
       >
@@ -191,7 +262,13 @@ export default function NotificationSettings({
         {settings.notifications_enabled && (
           <>
             {/* Push notifications */}
-            {!pushEnabled && "Notification" in (typeof window !== "undefined" ? window : {}) && (
+            {!pushEnabled && permissionState === "denied" && (
+              <div className="mb-4 rounded-xl border border-her-border/25 bg-her-surface/40 px-3 py-2.5 text-[11px] leading-relaxed text-her-text-muted/65">
+                push notifications are blocked in your browser settings. allow notifications for this site to turn them on.
+              </div>
+            )}
+
+            {!pushEnabled && permissionState !== "denied" && permissionState !== "unsupported" && (
               <button
                 onClick={enablePush}
                 className="mb-4 w-full rounded-xl bg-her-accent/10 py-2.5 text-[11px] tracking-[0.08em] text-her-accent/80 hover:bg-her-accent/15 transition-colors"
@@ -201,14 +278,28 @@ export default function NotificationSettings({
             )}
 
             {pushEnabled && (
-              <div className="mb-4 text-[11px] text-her-accent/50 tracking-[0.05em]">
-                ✓ push notifications active
+              <div className="mb-4 flex items-center justify-between">
+                <span className="text-[11px] text-her-accent/60 tracking-[0.05em]">
+                  ✓ push notifications active
+                </span>
+                <button
+                  onClick={disablePush}
+                  className="text-[10px] tracking-[0.06em] text-her-text-muted/45 hover:text-her-accent/70 transition-colors"
+                >
+                  disable
+                </button>
               </div>
             )}
 
             {pushError && (
-              <div className="mb-4 text-[11px] text-red-400/70 tracking-[0.05em] break-words">
+              <div role="alert" className="mb-4 text-[11px] text-her-accent/80 tracking-[0.05em] break-words">
                 push failed: {pushError}
+              </div>
+            )}
+
+            {saveError && (
+              <div role="alert" className="mb-3 text-[11px] text-her-accent/80 tracking-[0.05em]">
+                {saveError}
               </div>
             )}
 

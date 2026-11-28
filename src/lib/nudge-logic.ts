@@ -108,3 +108,31 @@ Avoid pretending the silence never happened.`;
 export function briefForOutreach(type: OutreachType): string {
   return type === "continuity" ? CONTINUITY_BRIEF : FRESH_BRIEF;
 }
+
+/**
+ * Guard against nudging users who are actively chatting in a newer conversation
+ * even though they own an older conversation past the 24h cutoff.
+ *
+ * Returns true if the nudge should be skipped:
+ * - Always skip if `isActiveInLastMinutes` is true (actively chatting right now).
+ * - Unless this is an explicit mid-conversation drop-off (`isDropoff === true`),
+ *   skip whenever the user's most recent conversation is newer than `inactivityThresholdHours`.
+ */
+export function shouldSkipNudgeForRecentActivity(params: {
+  mostRecentConversationAt: string | null;
+  isDropoff: boolean;
+  isActiveInLastMinutes: boolean;
+  inactivityThresholdHours?: number;
+  now?: Date;
+}): boolean {
+  if (params.isActiveInLastMinutes) return true;
+  if (params.isDropoff) return false;
+  if (!params.mostRecentConversationAt) return false;
+
+  const thresholdMs = (params.inactivityThresholdHours ?? 24) * 60 * 60 * 1000;
+  const nowMs = (params.now ?? new Date()).getTime();
+  const lastMs = new Date(params.mostRecentConversationAt).getTime();
+  if (Number.isNaN(lastMs)) return false;
+
+  return nowMs - lastMs < thresholdMs;
+}

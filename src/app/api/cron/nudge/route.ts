@@ -20,6 +20,7 @@ import {
   userIgnoredLastNudge,
   canSendNotification,
   getDropoffContext,
+  isUserActiveRecently,
 } from "@/lib/scheduled-events";
 import { buildNudgeMessage } from "@/lib/notification-messages";
 import { generateReengagement } from "@/lib/reengagement-intelligence";
@@ -33,11 +34,13 @@ import {
 import {
   canSendSpontaneousOutreach,
   briefForOutreach,
+  shouldSkipNudgeForRecentActivity,
 } from "@/lib/nudge-logic";
 import { countIgnoredLowPriority24h } from "@/lib/scheduled-events";
 import { getSupabaseClient } from "@/lib/supabase-client";
 import { sendPushNotification } from "@/lib/push";
 import { debug } from "@/lib/debug";
+import { verifyCronAuth, resolveNvidiaChatApiKey } from "@/lib/api-auth";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
@@ -49,16 +52,13 @@ const INACTIVITY_THRESHOLD_HOURS = 24;
 const MAX_NUDGES_PER_WINDOW = 3;
 
 export async function GET(req: NextRequest) {
-  // ── Auth: verify cron secret ──
-  const authHeader = req.headers.get("authorization");
-  const secret = authHeader?.replace("Bearer ", "") || req.headers.get("x-cron-secret") || req.nextUrl.searchParams.get("secret");
-  const expected = process.env.CRON_SECRET;
-
-  if (expected && secret !== expected) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  // ── Auth: verify cron secret (fails closed in production) ──
+  const cronAuth = verifyCronAuth(req);
+  if (!cronAuth.ok) {
+    return cronAuth.response;
   }
 
-  const apiKey = process.env.NVIDIA_CHAT_API_KEY;
+  const apiKey = resolveNvidiaChatApiKey();
   if (!apiKey) {
     return NextResponse.json({ error: "No API key" }, { status: 500 });
   }
@@ -164,6 +164,22 @@ export async function GET(req: NextRequest) {
           .eq("id", convoId)
           .single();
         lastMessageAtIso = (convoRow?.last_message_at as string | undefined) ?? null;
+      }
+
+      // Check whether the user's MOST RECENT conversation is actually inactive
+      // (a user with an old conversation >24h AND an active conversation <24h
+      // should NOT receive an inactivity nudge unless it's a valid drop-off).
+      const activeNow = await isUserActiveRecently(userId, convoId, 2);
+      if (
+        shouldSkipNudgeForRecentActivity({
+          mostRecentConversationAt: lastMessageAtIso,
+          isDropoff: !!dropoff?.isDropoff,
+          isActiveInLastMinutes: activeNow,
+          inactivityThresholdHours: INACTIVITY_THRESHOLD_HOURS,
+        })
+      ) {
+        skipped++;
+        continue;
       }
 
       // Step 17.7: lifecycle decision (default to reengageable if we have no
@@ -272,11 +288,15 @@ export async function GET(req: NextRequest) {
 
       // Push notification
       if (settings.push_subscription) {
-        await sendPushNotification(settings.push_subscription, {
-          title: "HER",
-          body: messageText,
-          data: { conversationId: convoId, url: "/chat" },
-        }).catch(() => {});
+        await sendPushNotification(
+          settings.push_subscription,
+          {
+            title: "HER",
+            body: messageText,
+            data: { conversationId: convoId, url: "/chat" },
+          },
+          { userId }
+        ).catch(() => {});
       }
 
       nudged++;

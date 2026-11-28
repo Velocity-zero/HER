@@ -16,6 +16,8 @@ export interface Message {
   image?: string;
   /** True while an image is being generated for this message */
   imageLoading?: boolean;
+  /** True while this assistant bubble is an in-flight placeholder (e.g. vision analysis) */
+  isPlaceholder?: boolean;
   /** If this message is a reply, a lightweight reference to the quoted message */
   replyTo?: ReplyRef;
   /** Emoji reactions — maps emoji to array of who reacted ("user" | "her") */

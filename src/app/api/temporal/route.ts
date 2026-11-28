@@ -11,7 +11,7 @@
  */
 
 import { NextRequest, NextResponse } from "next/server";
-import { validateApiRequest } from "@/lib/api-auth";
+import { validateApiRequest, resolveNvidiaChatApiKey } from "@/lib/api-auth";
 import {
   hasTemporalSignal,
   detectTemporalIntent,
@@ -60,7 +60,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ detected: false }, { status: 200 });
     }
 
-    const apiKey = process.env.NVIDIA_CHAT_API_KEY;
+    const apiKey = resolveNvidiaChatApiKey();
     if (!apiKey) {
       return NextResponse.json({ detected: false }, { status: 200 });
     }

@@ -1,0 +1,407 @@
+import { test, expect, type Page } from "@playwright/test";
+
+// 1x1 transparent PNG data URL for image studio / attachment tests
+const TINY_PNG_DATA_URL =
+  "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg==";
+
+/**
+ * Install deterministic browser stubs for microphone, AudioContext, and
+ * background non-critical API calls so E2E tests run cleanly without external
+ * API keys or physical audio hardware.
+ */
+async function setupChatMocks(page: Page, options?: { denyMic?: boolean }) {
+  await page.addInitScript((denyMic: boolean) => {
+    const stoppedTracks: string[] = [];
+    (window as unknown as { __herStoppedTracks: string[] }).__herStoppedTracks = stoppedTracks;
+
+    const fakeMediaDevices = {
+      getUserMedia: async () => {
+        if (denyMic) {
+          const err = new Error("Permission denied");
+          err.name = "NotAllowedError";
+          throw err;
+        }
+        const track = {
+          kind: "audio",
+          readyState: "live",
+          stop() {
+            this.readyState = "ended";
+            stoppedTracks.push("stopped");
+          },
+        };
+        return {
+          getTracks: () => [track],
+          getAudioTracks: () => [track],
+        } as unknown as MediaStream;
+      },
+    };
+
+    Object.defineProperty(navigator, "mediaDevices", {
+      configurable: true,
+      value: fakeMediaDevices,
+    });
+
+    // Stub AudioContext.createMediaStreamSource to accept our fake stream
+    const OrigAudioCtx = window.AudioContext;
+    if (OrigAudioCtx) {
+      const origCreate = OrigAudioCtx.prototype.createMediaStreamSource;
+      OrigAudioCtx.prototype.createMediaStreamSource = function (...args: unknown[]) {
+        try {
+          return origCreate.apply(this, args as [MediaStream]);
+        } catch {
+          return this.createGain() as unknown as MediaStreamAudioSourceNode;
+        }
+      };
+    }
+  }, !!options?.denyMic);
+
+  // Isolate browser tests from external Supabase network calls (if .env.local is configured)
+  await page.route("https://*.supabase.co/**", (route) =>
+    route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify([]) })
+  );
+
+  // Silence non-critical background endpoints unless overridden by a specific test
+  await page.route(/\/api\/chat\/react(\?|$)/, (route) =>
+    route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ emoji: null }) })
+  );
+  await page.route(/\/api\/imagine\/auto(\?|$)/, (route) =>
+    route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ generated: false }) })
+  );
+  await page.route(/\/api\/memory(\/|\?|$)/, (route) =>
+    route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ memoryContext: null }) })
+  );
+  await page.route(/\/api\/interaction(\/|\?|$)/, (route) =>
+    route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ interactionContext: null }) })
+  );
+  await page.route(/\/api\/tts(\?|$)/, (route) =>
+    route.fulfill({ status: 200, contentType: "audio/mpeg", body: Buffer.alloc(0) })
+  );
+}
+
+/** Navigate to /chat and wait for React client hydration + AuthProvider settle. */
+async function gotoChatReady(page: Page) {
+  await page.goto("/chat", { waitUntil: "networkidle" });
+  // Header renders "Sign in" only after client hydration & AuthProvider loading=false
+  await expect(page.locator("header").getByRole("button", { name: "Sign in" })).toBeVisible();
+}
+
+test.describe("HER End-to-End Application Suite", () => {
+  test("1. Landing page renders and navigates cleanly to /chat", async ({ page }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+
+    await setupChatMocks(page);
+    await page.goto("/", { waitUntil: "networkidle" });
+    await expect(page.getByRole("heading", { name: "HER" })).toBeVisible();
+    const cta = page.getByRole("link", { name: /say something/i });
+    await expect(cta).toBeVisible();
+
+    await Promise.all([
+      page.waitForURL(/\/chat$/),
+      cta.click(),
+    ]);
+    await expect(page.locator("header").getByText("HER")).toBeVisible();
+    await expect(page.getByPlaceholder("talk to me…")).toBeVisible();
+    expect(pageErrors).toEqual([]);
+  });
+
+  test("2. Starter chips prefill composer and conversation modes switch", async ({ page }) => {
+    await setupChatMocks(page);
+    await gotoChatReady(page);
+
+    // Conversation mode pills visible on load
+    const playfulBtn = page.getByRole("button", { name: "playful", exact: true });
+    await expect(playfulBtn).toBeVisible();
+    await playfulBtn.click();
+    await expect(playfulBtn).toHaveAttribute("data-active", "true");
+
+    // Starter suggestion chip prefills the composer
+    const firstChip = page.locator('[aria-label^="Start conversation:"]').first();
+    await expect(firstChip).toBeVisible();
+    const chipText = (await firstChip.textContent())?.trim() || "";
+    await firstChip.click();
+    await expect(page.getByPlaceholder("talk to me…")).toHaveValue(chipText);
+  });
+
+  test("3. Streaming short & normal chat replies render immediately and persist across reload", async ({ page }) => {
+    await setupChatMocks(page);
+
+    // Mock a short reply (<= 40 chars) to verify P0 fix: never trapped inside thinking spinner
+    await page.route(/\/api\/chat(\?|$)/, async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "text/plain; charset=utf-8",
+        body: "hey, i'm right here 😊",
+      });
+    });
+
+    await gotoChatReady(page);
+    const composer = page.getByPlaceholder("talk to me…");
+    await composer.fill("are you there?");
+    await composer.press("Enter");
+
+    await expect(page.getByText("are you there?")).toBeVisible();
+    await expect(page.getByText("hey, i'm right here 😊")).toBeVisible();
+
+    // Reload and verify localStorage session persistence
+    await page.reload({ waitUntil: "networkidle" });
+    await expect(page.getByText("are you there?")).toBeVisible();
+    await expect(page.getByText("hey, i'm right here 😊")).toBeVisible();
+  });
+
+  test("4. Pre-chunk stream error surfaces retry UI and retry does NOT duplicate user messages", async ({ page }) => {
+    await setupChatMocks(page);
+
+    let attempts = 0;
+    await page.route(/\/api\/chat(\?|$)/, async (route) => {
+      attempts++;
+      if (attempts === 1) {
+        await route.fulfill({
+          status: 502,
+          contentType: "text/plain; charset=utf-8",
+          body: "wait something broke on my end — try that again?",
+        });
+      } else {
+        await route.fulfill({
+          status: 200,
+          contentType: "text/plain; charset=utf-8",
+          body: "back now, tell me everything.",
+        });
+      }
+    });
+
+    await gotoChatReady(page);
+    const composer = page.getByPlaceholder("talk to me…");
+    await composer.fill("testing retry flow");
+    await composer.press("Enter");
+
+    // Error toast and retry button appear; error text is NOT rendered as a normal assistant bubble
+    await expect(page.getByRole("button", { name: "Dismiss error" })).toContainText("try that again");
+    const retryBtn = page.getByRole("button", { name: "Retry sending message" });
+    await expect(retryBtn).toBeVisible();
+
+    // Click Retry -> succeeds without duplicating the user bubble
+    await retryBtn.click();
+    await expect(page.getByText("back now, tell me everything.")).toBeVisible();
+    await expect(page.getByText("testing retry flow")).toHaveCount(1);
+    expect(attempts).toBe(2);
+  });
+
+  test("5. Message hover reply, emoji reactions, inline edit, and soft-delete work end-to-end", async ({ page }) => {
+    await setupChatMocks(page);
+    await page.route(/\/api\/chat(\?|$)/, async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "text/plain; charset=utf-8",
+        body: "that actually sounds really peaceful.",
+      });
+    });
+
+    await gotoChatReady(page);
+    const composer = page.getByPlaceholder("talk to me…");
+    await composer.fill("going for a late night walk");
+    await composer.press("Enter");
+
+    const herMsg = page.getByText("that actually sounds really peaceful.");
+    await expect(herMsg).toBeVisible();
+
+    // Hover HER's message -> P0 fix verifies BOTH emoji tray AND reply button appear simultaneously
+    const herRow = page.locator('[id^="msg-"]').filter({ hasText: "that actually sounds really peaceful." });
+    await herRow.hover();
+    await expect(herRow.getByRole("button", { name: "Reply to this message" })).toBeVisible();
+    await expect(herRow.getByRole("button", { name: "React with ❤️" })).toBeVisible();
+
+    // React with ❤️
+    await herRow.getByRole("button", { name: "React with ❤️" }).click();
+    await expect(herRow.getByRole("button", { name: "❤️" })).toBeVisible();
+
+    // Hover again and click Reply -> quote bar opens above composer
+    await herRow.hover();
+    await herRow.getByRole("button", { name: "Reply to this message" }).click();
+    await expect(page.getByText("replying to her")).toBeVisible();
+
+    // Send a quoted reply
+    await composer.fill("yeah it really was");
+    await composer.press("Enter");
+    await expect(page.getByText("yeah it really was")).toBeVisible();
+
+    // Hover first user message -> capture stable element ID so editing text doesn't invalidate locator
+    const initialUserRow = page.locator('[id^="msg-"]').filter({ hasText: "going for a late night walk" });
+    const userRowId = await initialUserRow.getAttribute("id");
+    expect(userRowId).toBeTruthy();
+    const userRow = page.locator(`[id="${userRowId}"]`);
+
+    await userRow.hover();
+    await userRow.getByRole("button", { name: "Edit message" }).click();
+    const editBox = userRow.locator("textarea");
+    await editBox.fill("going for a quiet midnight walk");
+    await userRow.getByRole("button", { name: "save" }).click();
+    await expect(userRow.getByText("going for a quiet midnight walk")).toBeVisible();
+    await expect(userRow.getByText("edited")).toBeVisible();
+
+    // Hover edited user message -> soft-delete it -> shows tombstone
+    await userRow.hover();
+    await userRow.getByRole("button", { name: "Delete message" }).click();
+    await expect(userRow.getByText("message deleted")).toBeVisible();
+  });
+
+  test("6. Phone call modal opens, connects, mutes, switches voice, and stops mic tracks on hangup", async ({ page }) => {
+    await setupChatMocks(page);
+    await gotoChatReady(page);
+
+    // Open call from header
+    await page.locator("header").getByRole("button", { name: /call/i }).click();
+
+    // Modal visible, transitions from calling… -> connected with timer
+    const hangupBtn = page.getByTitle("End phone call (Esc)");
+    await expect(hangupBtn).toBeVisible();
+    await expect(page.getByText("00:00").or(page.getByText("00:01"))).toBeVisible({ timeout: 3000 });
+
+    // Mute toggles UI and stops listening cleanly
+    const muteBtn = page.getByRole("button", { name: /^mute$/i });
+    await muteBtn.click();
+    await expect(page.getByText("microphone muted · tap unmute below")).toBeVisible();
+
+    // Voice selector opens and lets user pick Jenny
+    await page.getByRole("button", { name: /^voice$/i }).click();
+    await expect(page.getByText("Jenny (Neural)")).toBeVisible();
+    await page.getByText("Jenny (Neural)").click();
+
+    // Toggle captions off & on
+    const ccBtn = page.getByRole("button", { name: /captions/i });
+    await ccBtn.click();
+    await expect(page.getByText("microphone muted · tap unmute below")).toBeHidden();
+    await ccBtn.click();
+    await expect(page.getByText("microphone muted · tap unmute below")).toBeVisible();
+
+    // End call -> modal closes and mic track was stopped
+    await hangupBtn.click();
+    await expect(hangupBtn).toBeHidden();
+
+    const stoppedCount = await page.evaluate(
+      () => (window as unknown as { __herStoppedTracks: string[] }).__herStoppedTracks.length
+    );
+    expect(stoppedCount).toBeGreaterThan(0);
+  });
+
+  test("7. Phone call surfaces microphone denied notice when mic permission is blocked", async ({ page }) => {
+    await setupChatMocks(page, { denyMic: true });
+    await gotoChatReady(page);
+
+    await page.locator("header").getByRole("button", { name: /call/i }).click();
+    await expect(page.getByText("Microphone Blocked")).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(page.getByText("Microphone Blocked")).toBeHidden();
+  });
+
+  test("8. Image Studio opens, validates prompt, generates image, and displays image actions", async ({ page }) => {
+    await setupChatMocks(page);
+    await page.route(/\/api\/imagine(\?|$)/, async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          image: TINY_PNG_DATA_URL,
+          revisedPrompt: "Warm analog film sunset over quiet ocean waves",
+        }),
+      });
+    });
+
+    await gotoChatReady(page);
+    await page.getByRole("button", { name: "Open image studio" }).click();
+    await expect(page.getByText("image studio")).toBeVisible();
+
+    // Submit a prompt
+    const promptInput = page.locator("textarea").first();
+    await promptInput.fill("warm sunset over ocean waves");
+    await page.getByRole("button", { name: "create with her" }).click();
+
+    // Generated image + action buttons render in chat
+    await expect(page.getByAltText("Generated image")).toBeVisible({ timeout: 5000 });
+    await expect(page.getByRole("button", { name: "Save image" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Edit this image" })).toBeVisible();
+  });
+
+  test("9. Auth modal and Start Over confirmation work cleanly", async ({ page }) => {
+    await setupChatMocks(page);
+    await page.route(/\/api\/chat(\?|$)/, async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "text/plain; charset=utf-8",
+        body: "hey there!",
+      });
+    });
+
+    await gotoChatReady(page);
+
+    // Sign-in modal opens and validates invalid email
+    await page.locator("header").getByRole("button", { name: "Sign in" }).click();
+    await expect(page.getByRole("dialog", { name: "Sign in" })).toBeVisible();
+    await page.getByPlaceholder("your email").fill("not-an-email");
+    await page.getByRole("button", { name: "send sign-in link" }).click();
+    await expect(page.getByText("please enter a valid email")).toBeVisible();
+    await page.getByRole("button", { name: "Close" }).click();
+    await expect(page.getByRole("dialog", { name: "Sign in" })).toBeHidden();
+
+    // Send a message, then clear with Start Over -> Sure?
+    const composer = page.getByPlaceholder("talk to me…");
+    await composer.fill("clear me soon");
+    await composer.press("Enter");
+    await expect(page.getByText("clear me soon")).toBeVisible();
+
+    await page.getByRole("button", { name: /start over/i }).click();
+    await page.getByRole("button", { name: /confirm clear conversation/i }).click();
+    await expect(page.getByText("clear me soon")).toBeHidden();
+  });
+
+  test("10. PWA manifest, service worker, security headers, and live API contracts pass", async ({ request }) => {
+    // Security headers on /chat
+    const chatPageRes = await request.get("/chat");
+    expect(chatPageRes.status()).toBe(200);
+    expect(chatPageRes.headers()["x-content-type-options"]).toBe("nosniff");
+    expect(chatPageRes.headers()["x-frame-options"]).toBe("DENY");
+    expect(chatPageRes.headers()["content-security-policy"]).toContain("default-src 'self'");
+
+    // Manifest & all icons return 200
+    const manifestRes = await request.get("/manifest.json");
+    expect(manifestRes.status()).toBe(200);
+    const manifest = await manifestRes.json();
+    expect(manifest.short_name).toBe("HER");
+    for (const icon of manifest.icons as { src: string }[]) {
+      const iconRes = await request.get(icon.src);
+      expect(iconRes.status(), `Icon ${icon.src} should return 200`).toBe(200);
+    }
+
+    // Service worker returns 200 with no-cache and valid badge icon
+    const swRes = await request.get("/sw.js");
+    expect(swRes.status()).toBe(200);
+    expect(swRes.headers()["cache-control"]).toContain("no-cache");
+    const swBody = await swRes.text();
+    expect(swBody).not.toContain("icon-72x72.png");
+    expect(swBody).toContain("her-${data.conversationId}");
+
+    // Live API route validation checks
+    const badChat = await request.post("/api/chat", { data: { messages: [] } });
+    expect(badChat.status()).toBe(400);
+
+    const badTts = await request.post("/api/tts", { data: { text: "" } });
+    expect(badTts.status()).toBe(400);
+
+    const emptyStt = await request.post("/api/stt", {
+      headers: { "Content-Type": "audio/wav" },
+      data: Buffer.alloc(10),
+    });
+    expect(emptyStt.status()).toBe(200);
+    expect(await emptyStt.json()).toEqual({ transcript: "" });
+
+    const badVision = await request.post("/api/vision", {
+      data: { image: "invalid" },
+    });
+    expect(badVision.status()).toBe(400);
+
+    // Cron endpoints reject unauthenticated requests when CRON_SECRET is set
+    expect((await request.get("/api/cron/notify")).status()).toBe(401);
+    expect((await request.get("/api/cron/nudge")).status()).toBe(401);
+    expect((await request.get("/api/cron/integrity")).status()).toBe(401);
+  });
+});

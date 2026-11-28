@@ -214,16 +214,31 @@ export async function POST(req: NextRequest) {
     // ── Streaming path ──
     if (wantsStream) {
       trace.stage("llm_stream_start");
+      // Pull the first chunk BEFORE returning HTTP 200 so upstream failures
+      // (rate limit, auth, 5xx, timeout, empty stream) surface as proper HTTP
+      // error responses instead of being persisted as normal HER replies.
+      const streamIterator = generateStreamReply(finalPayload)[Symbol.asyncIterator]();
+      const firstResult = await streamIterator.next();
+      if (firstResult.done || !firstResult.value) {
+        throw new Error("Stream completed with zero chunks");
+      }
+      const firstChunk = firstResult.value;
+
       const stream = new ReadableStream({
         async start(controller) {
           const encoder = new TextEncoder();
-          let chunksEmitted = 0;
-          let accumulatedText = "";
+          let chunksEmitted = 1;
+          let accumulatedText = firstChunk;
           try {
-            for await (const chunk of generateStreamReply(finalPayload)) {
-              accumulatedText += chunk;
-              controller.enqueue(encoder.encode(chunk));
-              chunksEmitted++;
+            controller.enqueue(encoder.encode(firstChunk));
+            while (true) {
+              const { done, value } = await streamIterator.next();
+              if (done) break;
+              if (value) {
+                accumulatedText += value;
+                controller.enqueue(encoder.encode(value));
+                chunksEmitted++;
+              }
             }
             const { logPipelineStage } = await import("../../../lib/pipeline-logger");
             logPipelineStage("API Response (Stream Controller Ready)", accumulatedText);
@@ -231,7 +246,6 @@ export async function POST(req: NextRequest) {
             trace.stage("llm_stream_end", { chunks: chunksEmitted });
             trace.end({ outcome: "stream_ok", chunks: chunksEmitted });
           } catch (err) {
-            const msg = err instanceof Error ? err.message : "Stream failed";
             const cls = classifyFailure(err);
             console.error("[HER API] Stream error:", {
               traceId: trace.traceId,
@@ -240,17 +254,11 @@ export async function POST(req: NextRequest) {
             });
             trace.stage("llm_stream_error", { code: cls.code, chunksBeforeError: chunksEmitted });
             trace.end({ outcome: "stream_error", code: cls.code });
-            // If no chunks were emitted, enqueue descriptive error text so client receives the actual error
-            if (chunksEmitted === 0) {
-              const userErrorText = msg.includes("Missing NVIDIA_CHAT_API_KEY") || msg.includes("not configured")
-                ? msg
-                : cls.userMessage;
-              controller.enqueue(encoder.encode(userErrorText));
-              controller.close();
-            } else {
-              controller.error(err);
-            }
+            controller.error(err);
           }
+        },
+        async cancel() {
+          await streamIterator.return?.(undefined).catch(() => {});
         },
       });
 

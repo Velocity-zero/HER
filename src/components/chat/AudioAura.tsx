@@ -25,13 +25,14 @@ export default function AudioAura({
 
   // Store volatile callbacks & state in refs to prevent canvas resizing & jitter
   const stateRef = useRef<AuraState>(state);
-  stateRef.current = state;
-
   const getAudioVolumeRef = useRef(getAudioVolume);
-  getAudioVolumeRef.current = getAudioVolume;
-
   const getMicVolumeRef = useRef(getMicVolume);
-  getMicVolumeRef.current = getMicVolume;
+
+  useEffect(() => {
+    stateRef.current = state;
+    getAudioVolumeRef.current = getAudioVolume;
+    getMicVolumeRef.current = getMicVolume;
+  }, [state, getAudioVolume, getMicVolume]);
 
   useEffect(() => {
     const canvas = canvasRef.current;

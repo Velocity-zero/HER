@@ -390,7 +390,7 @@ export async function getConversationMessages(
         .eq("conversation_id", conversationId)
         .order("created_at", { ascending: false })
         .limit(limit);
-      data = fallback.data as any;
+      data = fallback.data as typeof data;
       error = fallback.error;
     }
 
@@ -442,7 +442,7 @@ export async function getOlderMessages(
         .lt("created_at", beforeIso)
         .order("created_at", { ascending: false })
         .limit(limit);
-      data = fallback.data as any;
+      data = fallback.data as typeof data;
       error = fallback.error;
     }
 

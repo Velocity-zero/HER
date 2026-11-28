@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { NVIDIA_CHAT_URL, NVIDIA_CHAT_MODEL } from "@/lib/provider";
-import { validateApiRequest, checkBodySize } from "@/lib/api-auth";
+import { validateApiRequest, checkBodySize, resolveNvidiaChatApiKey } from "@/lib/api-auth";
 
 /**
  * POST /api/chat/react
@@ -36,8 +36,8 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ emoji: null }, { status: 400 });
     }
 
-    const apiKey = process.env.NVIDIA_CHAT_API_KEY;
-    if (!apiKey || apiKey === "your_chat_key_here") {
+    const apiKey = resolveNvidiaChatApiKey();
+    if (!apiKey) {
       return NextResponse.json({ emoji: null });
     }
 

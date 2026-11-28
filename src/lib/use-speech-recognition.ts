@@ -104,11 +104,14 @@ export function useSpeechRecognition({
 }: UseSpeechRecognitionOptions = {}) {
   const [isListening, setIsListening] = useState(false);
   const [isUserSpeaking, setIsUserSpeaking] = useState(false);
+  const [isTranscribing, setIsTranscribing] = useState(false);
   const [transcript, setTranscript] = useState("");
   const [micPermission, setMicPermission] = useState<MicPermissionState>("prompt");
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const streamRef = useRef<MediaStream | null>(null);
+  const isStartingRef = useRef(false);
+  const stopRequestedDuringStartRef = useRef(false);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const analyserRef = useRef<AnalyserNode | null>(null);
   const processorRef = useRef<ScriptProcessorNode | null>(null);
@@ -207,6 +210,7 @@ export function useSpeechRecognition({
     const wavBlob = encodeWAV(samples16k, 16000);
 
     isTranscribingRef.current = true;
+    setIsTranscribing(true);
     try {
       const res = await fetch("/api/stt", {
         method: "POST",
@@ -218,6 +222,7 @@ export function useSpeechRecognition({
         const data = await res.json();
         const text = (data.transcript || "").trim();
         if (text) {
+          setErrorMessage(null);
           setTranscript(text);
           const durationMs = Math.max(400, Date.now() - (speechStartTimestampRef.current || Date.now()));
           const words = text.split(/\s+/).filter(Boolean);
@@ -236,11 +241,15 @@ export function useSpeechRecognition({
 
           onFinalTranscriptRef.current?.(text, emotion);
         }
+      } else {
+        setErrorMessage("Couldn't hear that clearly — try speaking again.");
       }
     } catch (err) {
       console.warn("[SpeechRecognition] Transcription request error:", err);
+      setErrorMessage("Voice connection hiccuped — try speaking again.");
     } finally {
       isTranscribingRef.current = false;
+      setIsTranscribing(false);
       speechStartTimestampRef.current = null;
     }
   }, []);
@@ -264,6 +273,14 @@ export function useSpeechRecognition({
       return;
     }
 
+    // Deduplicate concurrent calls while getUserMedia is awaiting permission
+    if (isStartingRef.current) {
+      stopRequestedDuringStartRef.current = false;
+      return;
+    }
+    isStartingRef.current = true;
+    stopRequestedDuringStartRef.current = false;
+
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: {
@@ -272,6 +289,12 @@ export function useSpeechRecognition({
           autoGainControl: true,
         },
       });
+
+      // If stopListening() ran while getUserMedia was pending, release tracks immediately
+      if (stopRequestedDuringStartRef.current) {
+        stream.getTracks().forEach((track) => track.stop());
+        return;
+      }
 
       streamRef.current = stream;
       setMicPermission("granted");
@@ -362,6 +385,8 @@ export function useSpeechRecognition({
             isSpeakingRef.current = true;
             speechStartTimestampRef.current = Date.now();
             setIsUserSpeaking(true);
+            setTranscript("");
+            setErrorMessage(null);
             onSpeechStartRef.current?.();
 
             // Prepend pre-roll buffer so initial words ("Hi", "Hey") are fully preserved
@@ -390,6 +415,8 @@ export function useSpeechRecognition({
         setErrorMessage("Unable to access microphone.");
       }
       setIsListening(false);
+    } finally {
+      isStartingRef.current = false;
     }
   }, [submitRecordedAudio]);
 
@@ -397,6 +424,9 @@ export function useSpeechRecognition({
    * Stops audio stream and cleans up all audio graph resources
    */
   const stopListening = useCallback(() => {
+    if (isStartingRef.current) {
+      stopRequestedDuringStartRef.current = true;
+    }
     setIsListening(false);
     setIsUserSpeaking(false);
     isSpeakingRef.current = false;
@@ -448,6 +478,11 @@ export function useSpeechRecognition({
     }
   }, [submitRecordedAudio]);
 
+  const clearTranscript = useCallback(() => {
+    setTranscript("");
+    setErrorMessage(null);
+  }, []);
+
   useEffect(() => {
     return () => {
       stopListening();
@@ -457,6 +492,7 @@ export function useSpeechRecognition({
   return {
     isListening,
     isUserSpeaking,
+    isTranscribing,
     transcript,
     micPermission,
     errorMessage,
@@ -464,6 +500,7 @@ export function useSpeechRecognition({
     startListening,
     stopListening,
     submitTranscript,
+    clearTranscript,
     getMicVolume,
   };
 }

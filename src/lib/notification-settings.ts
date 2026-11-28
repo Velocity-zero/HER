@@ -103,6 +103,32 @@ export async function savePushSubscription(
   return saveNotificationSettings(userId, { push_subscription: subscription });
 }
 
+/**
+ * Clear an expired/revoked Web Push subscription for a user (e.g. HTTP 410/404).
+ */
+export async function clearPushSubscription(userId: string): Promise<boolean> {
+  return saveNotificationSettings(userId, { push_subscription: null });
+}
+
+/**
+ * Convert a base64url-encoded VAPID public key into a Uint8Array for
+ * `pushManager.subscribe({ applicationServerKey })` (required by Safari/WebKit).
+ */
+export function urlBase64ToUint8Array(base64String: string): Uint8Array<ArrayBuffer> {
+  const padding = "=".repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replace(/-/g, "+").replace(/_/g, "/");
+  const rawData =
+    typeof atob === "function"
+      ? atob(base64)
+      : Buffer.from(base64, "base64").toString("binary");
+  const buffer = new ArrayBuffer(rawData.length);
+  const outputArray = new Uint8Array(buffer);
+  for (let i = 0; i < rawData.length; i++) {
+    outputArray[i] = rawData.charCodeAt(i);
+  }
+  return outputArray;
+}
+
 // ── Quiet Hours ────────────────────────────────────────────
 
 /**

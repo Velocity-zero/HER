@@ -32,13 +32,15 @@ self.addEventListener("push", (event) => {
   try {
     const payload = event.data.json();
     const title = payload.title || "HER";
+    const data = payload.data || {};
+    const tag = data.conversationId ? `her-${data.conversationId}` : "her-notification";
     const options = {
       body: payload.body || "",
       icon: "/icons/icon-192x192.png",
-      badge: "/icons/icon-72x72.png",
-      tag: "her-notification",
+      badge: "/icons/icon-192x192.png",
+      tag,
       renotify: true,
-      data: payload.data || {},
+      data,
     };
 
     event.waitUntil(self.registration.showNotification(title, options));

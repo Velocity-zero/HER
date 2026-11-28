@@ -13,6 +13,8 @@
  *      VAPID_SUBJECT=mailto:your@email.com
  */
 
+import { clearPushSubscription } from "./notification-settings";
+
 // ── Types ──────────────────────────────────────────────────
 
 export interface PushPayload {
@@ -24,17 +26,23 @@ export interface PushPayload {
   };
 }
 
+export interface SendPushOptions {
+  /** When provided, expired subscriptions (HTTP 410/404) are automatically cleared. */
+  userId?: string;
+}
+
 // ── Send Push ──────────────────────────────────────────────
 
 /**
  * Send a push notification to a subscriber.
  * Uses the Web Push protocol (VAPID).
  * Gracefully fails — push is best-effort.
- * If web-push is not installed, silently skips.
+ * Automatically clears expired/invalid endpoints (HTTP 410/404) when userId is given.
  */
 export async function sendPushNotification(
   subscription: PushSubscriptionJSON,
-  payload: PushPayload
+  payload: PushPayload,
+  options?: SendPushOptions
 ): Promise<boolean> {
   const vapidPublicKey = process.env.NEXT_PUBLIC_VAPID_PUBLIC_KEY;
   const vapidPrivateKey = process.env.VAPID_PRIVATE_KEY;
@@ -73,13 +81,17 @@ export async function sendPushNotification(
       console.warn("[HER Push] web-push not installed — skipping. Run: npm install web-push");
       return false;
     }
+    const isExpired = error.statusCode === 410 || error.statusCode === 404;
     console.error("[HER Push] sendNotification failed", {
       statusCode: error.statusCode,
       code: error.code,
       body: error.body,
       endpoint: subscription.endpoint?.slice(0, 60),
-      expired: error.statusCode === 410,
+      expired: isExpired,
     });
+    if (isExpired && options?.userId) {
+      await clearPushSubscription(options.userId).catch(() => {});
+    }
     return false;
   }
 }

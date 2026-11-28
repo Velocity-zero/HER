@@ -437,9 +437,10 @@ export default function HistoryDrawer({
         role="dialog"
         aria-modal="true"
         aria-label="Chat history"
+        aria-hidden={!open}
         tabIndex={-1}
         className={`history-drawer fixed inset-y-0 left-0 z-50 flex w-[280px] max-w-[80vw] flex-col border-r border-her-border/20 bg-her-bg shadow-lg transition-transform duration-300 ease-out sm:w-[300px] ${
-          open ? "translate-x-0" : "-translate-x-full"
+          open ? "translate-x-0 visible" : "-translate-x-full invisible pointer-events-none"
         }`}
         onClick={() => setMenuOpenId(null)}
       >

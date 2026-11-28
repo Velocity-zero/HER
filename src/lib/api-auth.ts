@@ -133,3 +133,63 @@ export function sanitizeMessageContent(content: string): string {
     ? content.slice(0, MAX_MESSAGE_LENGTH)
     : content;
 }
+
+// ── Shared Env & Cron Auth Helpers ─────────────────────────
+
+/**
+ * Resolve the NVIDIA chat API key consistently across all server routes
+ * (chat, react, temporal, cron/notify, cron/nudge).
+ * Supports NVIDIA_CHAT_API_KEY and the master NVIDIA_API_KEY fallback.
+ */
+export function resolveNvidiaChatApiKey(
+  env: Record<string, string | undefined> = process.env
+): string | null {
+  const candidates = [env.NVIDIA_CHAT_API_KEY, env.NVIDIA_API_KEY];
+  for (const raw of candidates) {
+    const trimmed = raw?.trim();
+    if (trimmed && !trimmed.startsWith("your_")) {
+      return trimmed;
+    }
+  }
+  return null;
+}
+
+/**
+ * Verify cron endpoint authorization.
+ * - Accepts `Authorization: Bearer <secret>`, `x-cron-secret`, or `?secret=`.
+ * - Fails CLOSED in production when `CRON_SECRET` is unset so cron routes
+ *   are never publicly triggerable.
+ */
+export function verifyCronAuth(
+  req: NextRequest,
+  env: Record<string, string | undefined> = process.env
+): { ok: true; secret: string | null } | { ok: false; response: NextResponse } {
+  const authHeader = req.headers.get("authorization");
+  const secret =
+    authHeader?.replace(/^Bearer\s+/i, "") ||
+    req.headers.get("x-cron-secret") ||
+    req.nextUrl.searchParams.get("secret");
+  const expected = env.CRON_SECRET?.trim();
+
+  if (!expected) {
+    if (env.NODE_ENV === "production") {
+      return {
+        ok: false,
+        response: NextResponse.json(
+          { error: "CRON_SECRET not configured" },
+          { status: 401 }
+        ),
+      };
+    }
+    return { ok: true, secret: secret ?? null };
+  }
+
+  if (secret !== expected) {
+    return {
+      ok: false,
+      response: NextResponse.json({ error: "Unauthorized" }, { status: 401 }),
+    };
+  }
+
+  return { ok: true, secret: secret ?? null };
+}

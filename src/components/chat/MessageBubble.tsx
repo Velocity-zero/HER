@@ -96,8 +96,8 @@ function MessageBubbleInner({
   const hasText = message.content.length > 0 && message.content !== "(shared a photo)";
   const isShort = !hasImage && message.content.length <= 40;
   const isLong = !hasImage && message.content.length > 600;
-  const isEmptyStreaming = isStreaming && !hasImage;
-  const isThinkingState = isEmptyStreaming && message.content.length <= 40;
+  const isEmptyStreaming = isStreaming && !hasImage && message.content.length === 0;
+  const isThinkingState = isEmptyStreaming || !!message.isPlaceholder;
   const isImageLoading = !!message.imageLoading;
   const isGeneratedImage = hasImage && !isUser;
   const showActions = isGeneratedImage && !isImageLoading && imageActions;
@@ -121,6 +121,15 @@ function MessageBubbleInner({
   const emojiHideTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const longPressTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const longPressFired = useRef(false);
+
+  // Clean up timers on unmount to avoid stray state updates
+  useEffect(() => {
+    return () => {
+      if (hideTimer.current) clearTimeout(hideTimer.current);
+      if (emojiHideTimer.current) clearTimeout(emojiHideTimer.current);
+      if (longPressTimer.current) clearTimeout(longPressTimer.current);
+    };
+  }, []);
 
   // Close emoji tray if streaming starts (prevents ghost tray during rapid state changes)
   if (isStreaming && showEmojiTray) {
@@ -864,10 +873,10 @@ function MessageBubbleInner({
         </div>
       )}
 
-      {/* Desktop action row for HER messages — reply and listen buttons, appears on hover */}
-      {!isUser && !showEmojiTray && (
+      {/* Desktop action row for HER messages — reply and listen buttons, visible on hover or while speaking */}
+      {!isUser && !isStreaming && !isThinkingState && !isDeleted && (
         <div className="animate-fade-in mt-1 hidden items-center gap-1 sm:flex self-start ml-1">
-          {onSpeak && hasText && !isStreaming && !isDeleted && (
+          {onSpeak && hasText && (
             <button
               type="button"
               onClick={(e) => {
@@ -905,7 +914,7 @@ function MessageBubbleInner({
           {canReply && showReplyBtn && (
             <button
               type="button"
-              onClick={(e) => { e.stopPropagation(); onReply!(message); setShowReplyBtn(false); }}
+              onClick={(e) => { e.stopPropagation(); onReply!(message); setShowReplyBtn(false); setShowEmojiTray(false); }}
               className="flex items-center gap-1 rounded-full px-2.5 py-1 text-[10px] tracking-[0.03em] text-her-text-muted/35 transition-all duration-200 hover:bg-her-surface/60 hover:text-her-text-muted/55 active:scale-[0.94]"
               aria-label="Reply to this message"
             >

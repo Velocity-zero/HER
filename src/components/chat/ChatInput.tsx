@@ -85,7 +85,7 @@ export default function ChatInput({
   const levelIntervalRef = useRef<NodeJS.Timeout | null>(null);
   const audioContextRef = useRef<AudioContext | null>(null);
   const analyserRef = useRef<AnalyserNode | null>(null);
-  const recognitionRef = useRef<any>(null);
+  const recognitionRef = useRef<{ stop?: () => void } | null>(null);
   const voiceTranscriptRef = useRef("");
 
   // Auto-focus when HER finishes replying — desktop only.
@@ -120,7 +120,7 @@ export default function ChatInput({
     levelIntervalRef.current = null;
 
     if (recognitionRef.current) {
-      try { recognitionRef.current.stop(); } catch {}
+      try { recognitionRef.current.stop?.(); } catch {}
       recognitionRef.current = null;
     }
 

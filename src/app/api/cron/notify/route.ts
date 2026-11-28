@@ -47,29 +47,26 @@ import {
   type MessageStyle,
 } from "@/lib/notification-emotion";
 import { debug, logHER, warnHER, errorHER } from "@/lib/debug";
+import { verifyCronAuth, resolveNvidiaChatApiKey } from "@/lib/api-auth";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
 
 export async function GET(req: NextRequest) {
-  // ── Auth: verify cron secret ──
-  // Supports: Vercel Cron (Authorization: Bearer), custom header, or query param
-  const authHeader = req.headers.get("authorization");
-  const secret = authHeader?.replace("Bearer ", "") || req.headers.get("x-cron-secret") || req.nextUrl.searchParams.get("secret");
-  const expected = process.env.CRON_SECRET;
+  // ── Auth: verify cron secret (fails closed in production) ──
+  const cronAuth = verifyCronAuth(req);
 
   logHER("Cron", "tick", "TICK", {
     ts: new Date().toISOString(),
-    hasSecret: !!secret,
-    secretMatches: !expected || secret === expected,
+    authorized: cronAuth.ok,
     ua: req.headers.get("user-agent"),
   });
 
-  if (expected && secret !== expected) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  if (!cronAuth.ok) {
+    return cronAuth.response;
   }
 
-  const apiKey = process.env.NVIDIA_CHAT_API_KEY;
+  const apiKey = resolveNvidiaChatApiKey();
   if (!apiKey) {
     return NextResponse.json({ error: "No API key" }, { status: 500 });
   }
@@ -223,14 +220,18 @@ export async function GET(req: NextRequest) {
 
       // ── Send push notification ──
       if (settings.push_subscription) {
-        await sendPushNotification(settings.push_subscription, {
-          title: voiceNote ? "HER 🎙️" : "HER",
-          body: voiceNote ? `🎙️ ${messageText}` : messageText,
-          data: {
-            conversationId: event.conversation_id,
-            url: "/chat",
+        await sendPushNotification(
+          settings.push_subscription,
+          {
+            title: voiceNote ? "HER 🎙️" : "HER",
+            body: voiceNote ? `🎙️ ${messageText}` : messageText,
+            data: {
+              conversationId: event.conversation_id,
+              url: "/chat",
+            },
           },
-        }).catch((err) => {
+          { userId: event.user_id }
+        ).catch((err) => {
           warnHER("Push", event.id, "send failed", { err: err instanceof Error ? err.message : String(err) });
         });
       }
@@ -403,11 +404,15 @@ export async function GET(req: NextRequest) {
       }
 
       if (settings.push_subscription) {
-        await sendPushNotification(settings.push_subscription, {
-          title: voiceNote ? "HER 🎙️" : "HER",
-          body: voiceNote ? `🎙️ ${messageText}` : messageText,
-          data: { conversationId: event.conversation_id, url: "/chat" },
-        }).catch((err) => warnHER("Push", event.id, "follow-up push failed", { err: err instanceof Error ? err.message : String(err) }));
+        await sendPushNotification(
+          settings.push_subscription,
+          {
+            title: voiceNote ? "HER 🎙️" : "HER",
+            body: voiceNote ? `🎙️ ${messageText}` : messageText,
+            data: { conversationId: event.conversation_id, url: "/chat" },
+          },
+          { userId: event.user_id }
+        ).catch((err) => warnHER("Push", event.id, "follow-up push failed", { err: err instanceof Error ? err.message : String(err) }));
       }
 
       await markFollowupSent(event.id);
