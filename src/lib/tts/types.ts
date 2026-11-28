@@ -13,6 +13,7 @@ export interface TTSSynthesizeOptions {
   rate?: string;
   pitch?: string;
   volume?: string;
+  mode?: string;
 }
 
 export type TTSProviderType = "cloud" | "browser-local" | "webgpu-onnx";

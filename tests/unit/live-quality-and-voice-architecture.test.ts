@@ -1,0 +1,288 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { NextRequest } from "next/server";
+import {
+  inferConversationalProsody,
+  formatForExpressiveTTS,
+} from "../../src/lib/voice-styles";
+import { generateSecMsGecV2 } from "../../src/lib/edge-tts-direct";
+import { SentenceChunker } from "../../src/lib/sentence-chunker";
+import { NvidiaProvider, DEFAULT_NVIDIA_CHAT_MODEL } from "../../src/lib/providers/NvidiaProvider";
+import { GroqProvider, DEFAULT_GROQ_CHAT_MODEL } from "../../src/lib/providers/GroqProvider";
+import { LLMRouter } from "../../src/lib/providers/Router";
+import { buildContext } from "../../src/lib/context";
+import { rankNarrativeMemories, formatMemoryForPrompt, type MemoryEntry } from "../../src/lib/memory";
+
+test("Edge TTS v2 DRM — matches Microsoft Sec-MS-GEC v2 golden test vector", () => {
+  const gec = generateSecMsGecV2(1795859000);
+  assert.match(gec, /^[0-9A-F]{16}-[0-9A-F]{64}$/);
+  assert.equal(
+    gec,
+    "601C649B795086CE-37D45943EFEA71B2A9CE0392AF0B55316423BE9730F88B8BD8FE882FE3F56A65"
+  );
+});
+
+test("Expressive Voice Prosody — infers non-robotic emotion across modes & text", () => {
+  const playful = inferConversationalProsody("haha no way that actually happened!");
+  assert.equal(playful.emotion, "playful");
+  assert.notEqual(playful.rate, "+0%");
+  assert.ok(playful.actingStyle.length > 20);
+
+  const excited = inferConversationalProsody("Wait omg that is so good, congrats!");
+  assert.equal(excited.emotion, "excited");
+  assert.equal(excited.rate, "+8%");
+
+  const comfort = inferConversationalProsody("That sounds really exhausting, I'm right here.");
+  assert.equal(comfort.emotion, "comfort");
+  assert.ok(comfort.rate.startsWith("-"), "Comfort mode should slow cadence naturally");
+
+  const comfortByMode = inferConversationalProsody("Tell me what happened.", "comfort");
+  assert.equal(comfortByMode.emotion, "comfort");
+
+  const reflective = inferConversationalProsody("Honestly, I wonder how that feels underneath.", "deep");
+  assert.equal(reflective.emotion, "reflective");
+
+  const curious = inferConversationalProsody("Wait what did they say next?");
+  assert.equal(curious.emotion, "curious");
+
+  const warmDefault = inferConversationalProsody("I just got back home.");
+  assert.equal(warmDefault.emotion, "warm");
+  assert.notEqual(
+    `${warmDefault.rate}|${warmDefault.pitch}`,
+    "+0%|+0Hz",
+    "Default conversational baseline must never be flat robotic +0%/+0Hz"
+  );
+});
+
+test("Expressive TTS Formatter — injects subtle Gemini vocal cues without mangling words", () => {
+  const formatted = formatForExpressiveTTS("haha wait — ahh... I needed that.");
+  assert.ok(formatted.includes("<laugh> haha"));
+  assert.ok(formatted.includes("<short pause>"));
+  assert.ok(formatted.includes("<sigh>"));
+});
+
+test("SentenceChunker — emits early first clause for low voice-call latency", () => {
+  const chunks: string[] = [];
+  const chunker = new SentenceChunker((s) => chunks.push(s));
+
+  // Streaming tokens before hitting a period: first chunk splits early on comma once buffered >= 34 chars
+  chunker.push("Hey I was just thinking about that, and ");
+  assert.equal(chunks.length, 1);
+  assert.equal(chunks[0], "Hey I was just thinking about that,");
+
+  chunker.push("I honestly think you handled it well. ");
+  assert.equal(chunks.length, 2);
+  assert.equal(chunks[1], "and I honestly think you handled it well.");
+
+  // Subsequent chunks wait for full sentence boundary even with commas
+  chunker.push("Even though it took a while, it ");
+  assert.equal(chunks.length, 2);
+  chunker.push("paid off. ");
+  assert.equal(chunks.length, 3);
+  assert.equal(chunks[2], "Even though it took a while, it paid off.");
+
+  // Reset restores first-chunk fast split
+  chunker.reset();
+  chunks.length = 0;
+  chunker.push("Wait hold on for a second — let me ");
+  assert.equal(chunks[0], "Wait hold on for a second —");
+});
+
+test("NvidiaProvider — defaults to active non-EOL model and auto-fails over on HTTP 410", async () => {
+  assert.equal(DEFAULT_NVIDIA_CHAT_MODEL, "nvidia/nemotron-3.5-lightning-30b-a3b");
+
+  const origFetch = globalThis.fetch;
+  const origKey = process.env.NVIDIA_API_KEY;
+  const origModel = process.env.NVIDIA_CHAT_MODEL;
+  process.env.NVIDIA_API_KEY = "nvapi-test-key";
+  process.env.NVIDIA_CHAT_MODEL = "meta/llama-3.2-11b-vision-instruct";
+
+  const requestedModels: string[] = [];
+  const capturedBodies: Array<Record<string, unknown>> = [];
+
+  globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+    const parsed = JSON.parse(String(init?.body || "{}")) as Record<string, unknown>;
+    requestedModels.push(String(parsed.model));
+    capturedBodies.push(parsed);
+
+    if (parsed.model === "meta/llama-3.2-11b-vision-instruct") {
+      return new Response(JSON.stringify({ status: 410, detail: "Model reached EOL" }), {
+        status: 410,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+
+    return new Response(
+      JSON.stringify({
+        choices: [{ message: { content: "Hey, I'm right here." } }],
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } }
+    );
+  }) as typeof fetch;
+
+  try {
+    const provider = new NvidiaProvider();
+    const reply = await provider.generate([{ role: "user", content: "hi" }], { max_tokens: 220 });
+    assert.equal(reply, "Hey, I'm right here.");
+    assert.equal(requestedModels[0], "meta/llama-3.2-11b-vision-instruct");
+    assert.equal(requestedModels[1], "nvidia/nemotron-3.5-lightning-30b-a3b");
+    assert.deepEqual(capturedBodies[1].chat_template_kwargs, { enable_thinking: false });
+    assert.equal(capturedBodies[1].max_tokens, 220);
+  } finally {
+    globalThis.fetch = origFetch;
+    if (origKey === undefined) delete process.env.NVIDIA_API_KEY;
+    else process.env.NVIDIA_API_KEY = origKey;
+    if (origModel === undefined) delete process.env.NVIDIA_CHAT_MODEL;
+    else process.env.NVIDIA_CHAT_MODEL = origModel;
+  }
+});
+
+test("GroqProvider — sends reasoning_effort=none and parses SSE stream cleanly", async () => {
+  assert.equal(DEFAULT_GROQ_CHAT_MODEL, "qwen/qwen3.8-27b");
+
+  const origFetch = globalThis.fetch;
+  const origKey = process.env.GROQ_API_KEY;
+  process.env.GROQ_API_KEY = "gsk_test_key";
+
+  let sentBody: Record<string, unknown> = {};
+  globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+    sentBody = JSON.parse(String(init?.body || "{}")) as Record<string, unknown>;
+    const sse =
+      'data: {"choices":[{"delta":{"content":"Hey "}}]}\n\n' +
+      'data: {"choices":[{"delta":{"content":"there!"}}]}\n\n' +
+      "data: [DONE]\n\n";
+    return new Response(sse, {
+      status: 200,
+      headers: { "Content-Type": "text/event-stream" },
+    });
+  }) as typeof fetch;
+
+  try {
+    const provider = new GroqProvider();
+    const chunks: string[] = [];
+    for await (const chunk of provider.stream([{ role: "user", content: "hey" }])) {
+      chunks.push(chunk);
+    }
+    assert.equal(chunks.join(""), "Hey there!");
+    assert.equal(sentBody.reasoning_effort, "none");
+  } finally {
+    globalThis.fetch = origFetch;
+    if (origKey === undefined) delete process.env.GROQ_API_KEY;
+    else process.env.GROQ_API_KEY = origKey;
+  }
+});
+
+test("LLMRouter — uses Groq as NVIDIA fallback when GROQ_API_KEY is configured", () => {
+  const origPrimary = process.env.PRIMARY_PROVIDER;
+  const origGroq = process.env.GROQ_API_KEY;
+  const origNvidia = process.env.NVIDIA_API_KEY;
+
+  process.env.PRIMARY_PROVIDER = "nvidia";
+  process.env.NVIDIA_API_KEY = "nvapi-live";
+  process.env.GROQ_API_KEY = "gsk_live";
+
+  try {
+    const router = new LLMRouter();
+    const chain = router.resolveProviderChain();
+    assert.equal(chain.primary.providerName, "nvidia");
+    assert.equal(chain.fallback.providerName, "groq");
+  } finally {
+    if (origPrimary === undefined) delete process.env.PRIMARY_PROVIDER;
+    else process.env.PRIMARY_PROVIDER = origPrimary;
+    if (origGroq === undefined) delete process.env.GROQ_API_KEY;
+    else process.env.GROQ_API_KEY = origGroq;
+    if (origNvidia === undefined) delete process.env.NVIDIA_API_KEY;
+    else process.env.NVIDIA_API_KEY = origNvidia;
+  }
+});
+
+test("Cross-Chat Memory Architecture — ranks and injects cross-chat facts cleanly into prompt", () => {
+  const memories: MemoryEntry[] = [
+    {
+      id: "m1",
+      user_id: "u1",
+      category: "life",
+      fact: "they have a golden retriever named Mochi",
+      confidence: 0.95,
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    },
+    {
+      id: "m2",
+      user_id: "u1",
+      category: "preference",
+      fact: "they love iced cardamom lattes while coding late at night",
+      confidence: 0.9,
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    },
+  ];
+
+  const ranked = rankNarrativeMemories(memories, { topic: "taking Mochi to the park" });
+  assert.equal(ranked[0].id, "m1", "Contextually relevant memory should rank first");
+
+  const memBlock = formatMemoryForPrompt(ranked, { topic: "taking Mochi to the park" });
+  assert.ok(memBlock && memBlock.includes("Mochi"));
+
+  const ctx = buildContext(
+    [{ id: "1", role: "user", content: "Guess who I'm walking right now?", timestamp: Date.now() }],
+    { memoryContext: memBlock, callMode: true }
+  );
+
+  const systemPrompt = ctx[0].content;
+  assert.ok(systemPrompt.includes("Mochi"), "System prompt must carry cross-chat memory");
+  assert.ok(systemPrompt.includes("LIVE PHONE CALL MODE"), "Call mode overlay must activate");
+  assert.ok(!systemPrompt.includes("Samantha"), "Companion name must never regress to Samantha");
+});
+
+test("/api/tts — routes through Gemini 3.8 TTS Tier 1 with expressive headers when GEMINI_API_KEY is set", async () => {
+  const { POST } = await import("../../src/app/api/tts/route");
+  const origFetch = globalThis.fetch;
+  const origGeminiKey = process.env.GEMINI_API_KEY;
+  process.env.GEMINI_API_KEY = "test-gemini-key-123";
+
+  let capturedGeminiBody: Record<string, unknown> = {};
+  const fakeWav = Buffer.from("RIFF\x24\x00\x00\x00WAVEfmt ", "binary").toString("base64");
+
+  globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+    const urlStr = String(url);
+    if (urlStr.includes("generativelanguage.googleapis.com")) {
+      capturedGeminiBody = JSON.parse(String(init?.body || "{}")) as Record<string, unknown>;
+      return new Response(
+        JSON.stringify({
+          steps: [
+            {
+              type: "model_output",
+              content: [{ type: "audio", data: fakeWav, mime_type: "audio/wav" }],
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }
+    throw new Error(`Unexpected fetch URL: ${urlStr}`);
+  }) as typeof fetch;
+
+  try {
+    const req = new NextRequest("http://localhost:3000/api/tts", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        text: "haha wait — that actually worked!",
+        voice: "en-US-AvaMultilingualNeural",
+        mode: "playful",
+      }),
+    });
+
+    const res = await POST(req);
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get("Content-Type"), "audio/wav");
+    assert.equal(res.headers.get("X-TTS-Engine"), "gemini-3.8-tts");
+    assert.equal(res.headers.get("X-TTS-Emotion"), "playful");
+    assert.equal(capturedGeminiBody.model, "gemini-3.8-flash-lite-tts");
+  } finally {
+    globalThis.fetch = origFetch;
+    if (origGeminiKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = origGeminiKey;
+  }
+});

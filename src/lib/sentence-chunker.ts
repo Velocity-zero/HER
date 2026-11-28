@@ -12,6 +12,7 @@ export class SentenceChunker {
   private buffer: string = "";
   private onSentence: (sentence: string) => void;
   private minSentenceLength: number;
+  private emittedCount: number = 0;
 
   constructor(onSentence: (sentence: string) => void, minSentenceLength = 12) {
     this.onSentence = onSentence;
@@ -33,7 +34,16 @@ export class SentenceChunker {
   private extractSentences(): void {
     while (this.buffer.length > 0) {
       // Find sentence boundary: . ! ? or \n followed by whitespace or end of line
-      const match = this.findBoundaryIndex(this.buffer);
+      let match = this.findBoundaryIndex(this.buffer);
+
+      // Low-latency first-chunk optimization for live phone calls:
+      // On the very first chunk only, if we've buffered a substantial clause (>= 34 chars)
+      // without hitting a period yet, split cleanly on a natural pause (, ; —) so audio
+      // playback begins ~400-600ms sooner.
+      if (match === -1 && this.emittedCount === 0 && this.buffer.length >= 34) {
+        match = this.findFirstClauseBoundaryIndex(this.buffer);
+      }
+
       if (match === -1) {
         break;
       }
@@ -42,9 +52,25 @@ export class SentenceChunker {
       this.buffer = this.buffer.slice(match).trimStart();
 
       if (candidate.length > 0) {
+        this.emittedCount++;
         this.onSentence(candidate);
       }
     }
+  }
+
+  /**
+   * Finds an early natural clause boundary (, ; —) for the first emitted chunk only.
+   */
+  private findFirstClauseBoundaryIndex(str: string): number {
+    const clauseRegex = /(,|;|\u2014)\s+/g;
+    let match: RegExpExecArray | null;
+    while ((match = clauseRegex.exec(str)) !== null) {
+      const delimiterEnd = match.index + match[1].length;
+      if (str.slice(0, delimiterEnd).trim().length >= 18) {
+        return delimiterEnd;
+      }
+    }
+    return -1;
   }
 
   /**
@@ -98,6 +124,7 @@ export class SentenceChunker {
   flush(): void {
     const remaining = this.buffer.trim();
     if (remaining.length > 0) {
+      this.emittedCount++;
       this.onSentence(remaining);
     }
     this.buffer = "";
@@ -108,5 +135,6 @@ export class SentenceChunker {
    */
   reset(): void {
     this.buffer = "";
+    this.emittedCount = 0;
   }
 }

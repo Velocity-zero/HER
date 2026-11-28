@@ -199,10 +199,11 @@ export async function POST(req: NextRequest) {
     const chatApiKey =
       process.env.NVIDIA_API_KEY ||
       process.env.NVIDIA_CHAT_API_KEY ||
+      process.env.GROQ_API_KEY ||
       process.env.OPENCODE_ZEN_API_KEY ||
       process.env.OPENCODE_ZEN_KEY;
     if (!chatApiKey || chatApiKey.startsWith("your_")) {
-      const missingKeyMsg = "Missing API key. Set NVIDIA_API_KEY in your environment.";
+      const missingKeyMsg = "Missing API key. Set NVIDIA_API_KEY or GROQ_API_KEY in your environment.";
       console.error("[HER API] Key error:", missingKeyMsg);
       if (wantsStream) {
         return new Response(missingKeyMsg, { status: 500 });
@@ -213,13 +214,16 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    // Keep voice call replies crisp and low-latency (2-4 spoken sentences)
+    const providerOptions = body.callMode ? { max_tokens: 220 } : undefined;
+
     // ── Streaming path ──
     if (wantsStream) {
       trace.stage("llm_stream_start");
       // Pull the first chunk BEFORE returning HTTP 200 so upstream failures
       // (rate limit, auth, 5xx, timeout, empty stream) surface as proper HTTP
       // error responses instead of being persisted as normal HER replies.
-      const streamIterator = generateStreamReply(finalPayload)[Symbol.asyncIterator]();
+      const streamIterator = generateStreamReply(finalPayload, providerOptions)[Symbol.asyncIterator]();
       const firstResult = await streamIterator.next();
       if (firstResult.done || !firstResult.value) {
         throw new Error("Stream completed with zero chunks");
@@ -281,7 +285,7 @@ export async function POST(req: NextRequest) {
     trace.stage("llm_request_start");
     let reply: string;
     try {
-      reply = await generateReply(finalPayload);
+      reply = await generateReply(finalPayload, providerOptions);
     } catch (err) {
       const cls = classifyFailure(err);
       const retryable = cls.code === "HER_TIMEOUT" || cls.code === "HER_PROVIDER_ERROR";
@@ -300,7 +304,7 @@ export async function POST(req: NextRequest) {
         userTimezone: body.userTimezone,
         callMode: body.callMode,
       });
-      reply = await generateReply(lightweight);
+      reply = await generateReply(lightweight, providerOptions);
     }
     trace.stage("llm_request_end", { replyChars: reply.length });
     trace.end({ outcome: "ok", replyChars: reply.length });

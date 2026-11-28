@@ -8,6 +8,7 @@ import { ModelMessage } from "../types";
 import { ChatProvider, ProviderHealthState, ProviderOptions, ExtendedAuditParams } from "./types";
 import { OpenCodeZenProvider } from "./OpenCodeZenProvider";
 import { NvidiaProvider } from "./NvidiaProvider";
+import { GroqProvider } from "./GroqProvider";
 import { logPipelineStage } from "../pipeline-logger";
 
 export function isIncompleteSentence(text: string): boolean {
@@ -51,6 +52,7 @@ export class LLMRouter {
     // Register default built-in providers
     this.registerProvider(new OpenCodeZenProvider());
     this.registerProvider(new NvidiaProvider());
+    this.registerProvider(new GroqProvider());
   }
 
   /**
@@ -90,6 +92,10 @@ export class LLMRouter {
       (process.env.NVIDIA_API_KEY || process.env.NVIDIA_CHAT_API_KEY) &&
       !process.env.NVIDIA_API_KEY?.startsWith("your_")
     );
+    const hasGroqKey = Boolean(
+      process.env.GROQ_API_KEY &&
+      !process.env.GROQ_API_KEY.startsWith("your_")
+    );
     const hasOpenCodeKey = Boolean(
       (process.env.OPENCODE_ZEN_API_KEY || process.env.OPENCODE_ZEN_KEY) &&
       !process.env.OPENCODE_ZEN_API_KEY?.startsWith("your_")
@@ -99,6 +105,8 @@ export class LLMRouter {
     if (!primaryName) {
       if (hasNvidiaKey && !hasOpenCodeKey) {
         primaryName = "nvidia";
+      } else if (hasGroqKey && !hasOpenCodeKey && !hasNvidiaKey) {
+        primaryName = "groq";
       } else {
         primaryName = "opencode";
       }
@@ -106,7 +114,15 @@ export class LLMRouter {
 
     const primary = this.providers.get(primaryName) || this.providers.get("nvidia") || Array.from(this.providers.values())[0];
 
-    let fallbackName = primary.providerName.toLowerCase() === "opencode" ? "nvidia" : "opencode";
+    let fallbackName: string;
+    if (primary.providerName.toLowerCase() === "opencode") {
+      fallbackName = hasNvidiaKey ? "nvidia" : hasGroqKey ? "groq" : "nvidia";
+    } else if (primary.providerName.toLowerCase() === "nvidia") {
+      // Prefer Groq over OpenCode as fallback when GROQ_API_KEY is configured
+      fallbackName = hasGroqKey && this.providers.has("groq") ? "groq" : "opencode";
+    } else {
+      fallbackName = hasNvidiaKey ? "nvidia" : "opencode";
+    }
     if (!this.providers.has(fallbackName) || fallbackName === primary.providerName.toLowerCase()) {
       const candidates = Array.from(this.providers.keys()).filter((k) => k !== primary.providerName.toLowerCase());
       fallbackName = candidates[0] || primary.providerName.toLowerCase();

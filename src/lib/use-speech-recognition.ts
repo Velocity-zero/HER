@@ -17,7 +17,7 @@ export interface VoiceEmotion {
 export interface UseSpeechRecognitionOptions {
   onFinalTranscript?: (text: string, emotion?: VoiceEmotion) => void;
   onSpeechStart?: () => void;
-  silenceTimeoutMs?: number; // default: 950ms
+  silenceTimeoutMs?: number; // default: 680ms
   lang?: string;
   /** Whether HER is currently speaking or streaming audio (mutes STT to prevent feedback) */
   isPlaybackActive?: boolean;
@@ -90,16 +90,16 @@ function downsampleTo16k(samples: Float32Array, inputSampleRate: number): Float3
  *
  * Uses navigator.mediaDevices.getUserMedia + Web Audio API (zero webkitSpeechRecognition):
  * - ZERO Google Voice Search earcons/chimes on Android/Desktop
- * - Circular pre-roll buffer (preserves first syllables: "Hi", "Hey", "Samantha")
+ * - Circular pre-roll buffer (preserves first syllables: "Hi", "Hey", "Satya")
  * - Real-time Voice Activity Detection (VAD) with adaptive noise-floor calibration
  * - High-speed transcription via /api/stt (Groq Whisper Turbo / resilient fallback)
- * - Acoustic echo protection & live barge-in interruption while Samantha is speaking
+ * - Acoustic echo protection & live barge-in interruption while Satya is speaking
  * - Real-time volume metrics for AudioAura visualizer
  */
 export function useSpeechRecognition({
   onFinalTranscript,
   onSpeechStart,
-  silenceTimeoutMs = 950,
+  silenceTimeoutMs = 680,
   isPlaybackActive = false,
 }: UseSpeechRecognitionOptions = {}) {
   const [isListening, setIsListening] = useState(false);
@@ -153,10 +153,10 @@ export function useSpeechRecognition({
       setIsUserSpeaking(false);
       utteranceSlicesRef.current = [];
     } else {
-      // 400ms grace window so speaker reverb/decay doesn't trip user speech detection
+      // 250ms grace window so speaker reverb/decay doesn't trip user speech detection
       const timer = setTimeout(() => {
         isGracePeriodRef.current = false;
-      }, 400);
+      }, 250);
       return () => clearTimeout(timer);
     }
   }, [isPlaybackActive]);
@@ -342,7 +342,7 @@ export function useSpeechRecognition({
         const normalizedVol = Math.min(1, rms * 14);
         currentVolumeRef.current = normalizedVol;
 
-        // While Samantha is speaking: check for acoustic barge-in interruption
+        // While Satya is speaking: check for acoustic barge-in interruption
         if (isPlaybackActiveRef.current) {
           const elapsed = Date.now() - playbackStartTimeRef.current;
           // Protect initial 1.5s from acoustic speaker bleed, and require intentional loud user voice

@@ -17,13 +17,16 @@
  */
 
 import { NVIDIA_CHAT_URL, NVIDIA_CHAT_MODEL } from "./provider";
+import { RECOMMENDED_NVIDIA_CHAT_MODELS } from "./providers/NvidiaProvider";
+import { DEFAULT_GROQ_CHAT_MODEL, GROQ_CHAT_BASE_URL } from "./providers/GroqProvider";
 
 // ── NVIDIA Chat Helper (server-side only) ──────────────────
 
 /**
- * Minimal non-streaming call to Qwen3-Next-80B-A3B-Instruct.
- * Used for server-side orchestration steps that don't need streaming.
- * Throws on any API error so callers can handle gracefully.
+ * Minimal non-streaming orchestration call (used by memory extraction,
+ * vision voice refinement, and image prompt enhancement).
+ * Automatically fails over across active NVIDIA NIM models (handling 404/410 EOL)
+ * and falls back to Groq (`qwen/qwen3.8-27b`) when `GROQ_API_KEY` is configured.
  */
 export async function nvidiaChat(
   messages: { role: "system" | "user" | "assistant"; content: string }[],
@@ -32,40 +35,101 @@ export async function nvidiaChat(
   const apiKey =
     process.env.NVIDIA_API_KEY ||
     process.env.NVIDIA_CHAT_API_KEY;
-  if (!apiKey || apiKey.startsWith("your_")) {
+  const groqKey = process.env.GROQ_API_KEY?.trim();
+
+  if ((!apiKey || apiKey.startsWith("your_")) && (!groqKey || groqKey.startsWith("your_"))) {
     throw new Error("Missing NVIDIA_API_KEY");
   }
 
-  const modelToUse = process.env.NVIDIA_CHAT_MODEL || NVIDIA_CHAT_MODEL;
+  let lastError: Error | null = null;
 
-  const res = await fetch(NVIDIA_CHAT_URL, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${apiKey}`,
-    },
-    body: JSON.stringify({
-      model: modelToUse,
+  if (apiKey && !apiKey.startsWith("your_")) {
+    const envModel = process.env.NVIDIA_CHAT_MODEL?.trim();
+    const candidates = Array.from(
+      new Set([
+        ...(envModel ? [envModel] : []),
+        NVIDIA_CHAT_MODEL,
+        ...RECOMMENDED_NVIDIA_CHAT_MODELS.slice(0, 3),
+      ])
+    );
+
+    for (const modelToUse of candidates) {
+      try {
+        const body: Record<string, unknown> = {
+          model: modelToUse,
+          messages,
+          max_tokens: options.maxTokens ?? 1024,
+          temperature: options.temperature ?? 0.7,
+          top_p: options.topP ?? 0.9,
+          frequency_penalty: 0,
+          presence_penalty: 0,
+          stream: false,
+        };
+        if (modelToUse.includes("nemotron")) {
+          body.chat_template_kwargs = { enable_thinking: false };
+        }
+
+        const res = await fetch(NVIDIA_CHAT_URL, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${apiKey}`,
+          },
+          body: JSON.stringify(body),
+          signal: AbortSignal.timeout(15_000),
+        });
+
+        if (!res.ok) {
+          const errBody = await res.text().catch(() => "");
+          if (res.status === 404 || res.status === 410) {
+            lastError = new Error(`NVIDIA chat error (${res.status}): ${errBody.slice(0, 150)}`);
+            continue;
+          }
+          if (res.status === 429) throw new Error("429 Too Many Requests");
+          throw new Error(`NVIDIA chat error (${res.status}): ${errBody.slice(0, 200)}`);
+        }
+
+        const data = await res.json();
+        const text = data?.choices?.[0]?.message?.content;
+        if (text && text.trim()) return text.trim();
+        lastError = new Error("NVIDIA chat returned empty response");
+      } catch (err) {
+        lastError = err instanceof Error ? err : new Error(String(err));
+      }
+    }
+  }
+
+  // Fallback to Groq fast chat if NVIDIA failed or isn't configured
+  if (groqKey && !groqKey.startsWith("your_")) {
+    const groqModel = process.env.GROQ_CHAT_MODEL?.trim() || DEFAULT_GROQ_CHAT_MODEL;
+    const groqBody: Record<string, unknown> = {
+      model: groqModel,
       messages,
       max_tokens: options.maxTokens ?? 1024,
       temperature: options.temperature ?? 0.7,
       top_p: options.topP ?? 0.9,
-      frequency_penalty: 0,
-      presence_penalty: 0,
       stream: false,
-    }),
-  });
-
-  if (!res.ok) {
-    const errBody = await res.text().catch(() => "");
-    if (res.status === 429) throw new Error("429 Too Many Requests");
-    throw new Error(`NVIDIA chat error (${res.status}): ${errBody.slice(0, 200)}`);
+    };
+    if (groqModel.includes("qwen3")) {
+      groqBody.reasoning_effort = "none";
+    }
+    const res = await fetch(`${GROQ_CHAT_BASE_URL}/chat/completions`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${groqKey}`,
+      },
+      body: JSON.stringify(groqBody),
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (res.ok) {
+      const data = await res.json();
+      const text = data?.choices?.[0]?.message?.content;
+      if (text && text.trim()) return text.trim();
+    }
   }
 
-  const data = await res.json();
-  const text = data?.choices?.[0]?.message?.content;
-  if (!text) throw new Error("NVIDIA chat returned empty response");
-  return text.trim();
+  throw lastError ?? new Error("NVIDIA chat failed");
 }
 
 // ── Vision Refinement ──────────────────────────────────────

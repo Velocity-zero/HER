@@ -6,6 +6,7 @@ import { SentenceChunker } from "./sentence-chunker";
 
 export interface UseVoicePlayerOptions {
   voice?: string;
+  mode?: string;
   onSentenceStart?: (sentence: string) => void;
   onPlaybackEnd?: () => void;
 }
@@ -39,6 +40,7 @@ export function useVoicePlayer(options: UseVoicePlayerOptions = {}) {
   useEffect(() => {
     const player = new VoicePlayer({
       voice: selectedVoice,
+      mode: options.mode,
       onSentenceStart: (sentence) => {
         setIsPlaying(true);
         setIsSynthesizing(true);
@@ -73,10 +75,10 @@ export function useVoicePlayer(options: UseVoicePlayerOptions = {}) {
     };
   }, []);
 
-  // Update voice option when changed
+  // Update voice and conversation mode options when changed
   useEffect(() => {
-    playerRef.current?.updateOptions({ voice: selectedVoice });
-  }, [selectedVoice]);
+    playerRef.current?.updateOptions({ voice: selectedVoice, mode: options.mode });
+  }, [selectedVoice, options.mode]);
 
   /**
    * Feed a chunk of streamed text from LLM response.

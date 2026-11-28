@@ -16,6 +16,22 @@ export interface VoiceProsodyConfig {
   volume: string;
 }
 
+export interface InferredProsody {
+  emotion:
+    | "playful"
+    | "excited"
+    | "comfort"
+    | "curious"
+    | "reflective"
+    | "reassuring"
+    | "warm";
+  rate: string;
+  pitch: string;
+  volume: string;
+  /** Natural acting direction for expressive neural TTS engines (e.g. Gemini 3.8 TTS) */
+  actingStyle: string;
+}
+
 export const VOICE_STYLES: Record<string, VoiceProsodyConfig> = {
   amazed: { rate: "+8%", pitch: "+12Hz", volume: "+10%" },
   amused: { rate: "+6%", pitch: "+6Hz", volume: "+5%" },
@@ -163,41 +179,158 @@ export function processSpeechText(
 }
 
 /**
- * Server-side TTS synthesis for notification voice notes and background audio generation.
- * Generates an MP3 data URI or buffer representation with emotional prosody.
+ * Infers natural conversational emotion & prosody from plain text and conversation mode.
+ * Prevents flat, robotic +0%/+0Hz delivery even when the model emits clean, tag-free prose
+ * (as enforced in call mode and style.ts).
  */
+export function inferConversationalProsody(
+  text: string,
+  mode?: string
+): InferredProsody {
+  const t = text.trim();
+  const lower = t.toLowerCase();
+
+  // 1. Playful / laughing / teasing cues
+  if (
+    /\b(haha|hehe|lmao|lol|hilarious|kidding|teasing|ridiculous|wild|chaotic|no way)\b/.test(lower) ||
+    /😂|😄|😆|😜|😏/.test(t)
+  ) {
+    return {
+      emotion: "playful",
+      rate: "+5%",
+      pitch: "+5Hz",
+      volume: "+4%",
+      actingStyle: "Speak warmly with a light, playful smile and natural conversational rhythm, as a close friend laughing softly.",
+    };
+  }
+
+  // 2. Excited / celebratory cues
+  if (
+    /!/.test(t) &&
+    /\b(yes|wait|oh|omg|amazing|awesome|proud|incredible|love that|congrats|finally|whoa|so good|yay)\b/.test(lower)
+  ) {
+    return {
+      emotion: "excited",
+      rate: "+8%",
+      pitch: "+7Hz",
+      volume: "+6%",
+      actingStyle: "Speak with genuine warmth, bright energy, and natural enthusiasm, like a best friend sharing exciting news.",
+    };
+  }
+
+  // 3. Comfort / tender / empathetic cues (or comfort mode)
+  if (
+    mode === "comfort" ||
+    /\b(i'm sorry|that's heavy|that sounds hard|exhausting|overwhelming|take a breath|right here|it's okay|no rush|tough day|rough|hurts|drained|tired|breathe|gentle)\b/.test(
+      lower
+    )
+  ) {
+    return {
+      emotion: "comfort",
+      rate: "-7%",
+      pitch: "-2Hz",
+      volume: "-4%",
+      actingStyle: "Speak softly, gently, and unhurriedly with deep warmth and closeness, like comforting someone you care about.",
+    };
+  }
+
+  // 4. Deep / reflective cues (or deep mode)
+  if (
+    mode === "deep" ||
+    /\b(honestly|i wonder|makes me think|meaning|feels like|quietly|underneath|truth is|sometimes|realize)\b/.test(
+      lower
+    ) ||
+    /\.{3}|—/.test(t)
+  ) {
+    return {
+      emotion: "reflective",
+      rate: "-5%",
+      pitch: "-1Hz",
+      volume: "-2%",
+      actingStyle: "Speak thoughtfully and intimately at a relaxed pace, with natural pauses and quiet sincerity.",
+    };
+  }
+
+  // 5. Curious / engaging question cues (or curious mode)
+  if (mode === "curious" || /\?$/.test(t)) {
+    return {
+      emotion: "curious",
+      rate: "+3%",
+      pitch: "+4Hz",
+      volume: "+2%",
+      actingStyle: "Speak with genuine curiosity, lightness, and an engaged conversational lift at the end.",
+    };
+  }
+
+  // 6. Playful mode baseline
+  if (mode === "playful") {
+    return {
+      emotion: "playful",
+      rate: "+4%",
+      pitch: "+4Hz",
+      volume: "+3%",
+      actingStyle: "Speak in a lively, warm, slightly teasing tone with relaxed everyday cadence.",
+    };
+  }
+
+  // 7. Reassuring short check-ins
+  if (/\b(i got you|don't worry|you've got this|all good|we can figure|i'm here)\b/.test(lower)) {
+    return {
+      emotion: "reassuring",
+      rate: "-3%",
+      pitch: "+1Hz",
+      volume: "+0%",
+      actingStyle: "Speak steadily and warmly with calm reassurance and natural human phrasing.",
+    };
+  }
+
+  // 8. Default warm human baseline — subtle natural lift, never dead flat +0% / +0Hz
+  return {
+    emotion: "warm",
+    rate: "+2%",
+    pitch: "+2Hz",
+    volume: "+0%",
+    actingStyle: "Speak naturally, warmly, and conversationally like a close friend on a real phone call — relaxed, intimate, and unscripted.",
+  };
+}
+
+/**
+ * Formats text for Gemini 3.8 Flash Lite TTS with subtle natural inline vocal cues
+ * (e.g. <laugh>, <sigh>, <short pause>) without changing the spoken words.
+ */
+export function formatForExpressiveTTS(cleanText: string): string {
+  return cleanText
+    .replace(/\b(haha+|hehe+)\b/gi, "<laugh> $1")
+    .replace(/\bahh\.\.\./gi, "<sigh>")
+    .replace(/\s*—\s*/g, " <short pause> ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 /**
  * Server-side TTS synthesis for notification voice notes and background audio generation.
- * Generates an MP3 data URI representation with emotional prosody.
+ * Uses direct Edge Neural TTS v2 with inferred emotional prosody.
  */
 export async function synthesizeVoiceNoteAudio(
   text: string,
-  preferredVoice: string = "en-US-AvaMultilingualNeural"
+  preferredVoice: string = "en-US-AvaMultilingualNeural",
+  mode?: string
 ): Promise<{ audioUrl: string; duration: number } | null> {
   try {
-    const { cleanText, rate, pitch, volume } = processSpeechText(text);
+    const processed = processSpeechText(text);
+    const cleanText = processed.cleanText;
     if (!cleanText) return null;
 
-    const { Communicate } = await import("edge-tts-universal");
-    const communicate = new Communicate(cleanText, {
-      voice: preferredVoice,
-      rate,
-      pitch,
-      volume,
-      connectionTimeout: 12000,
-    });
+    const inferred = inferConversationalProsody(cleanText, mode);
+    const rate = processed.detectedStyle ? processed.rate : inferred.rate;
+    const pitch = processed.detectedStyle ? processed.pitch : inferred.pitch;
+    const volume = processed.detectedStyle ? processed.volume : inferred.volume;
 
-    const chunks: Buffer[] = [];
-    for await (const chunk of communicate.stream()) {
-      if (chunk.type === "audio" && chunk.data) {
-        chunks.push(Buffer.isBuffer(chunk.data) ? chunk.data : Buffer.from(chunk.data));
-      }
-    }
+    const { synthesizeEdgeTTSDirect } = await import("./edge-tts-direct");
+    const audioBytes = await synthesizeEdgeTTSDirect(cleanText, preferredVoice, rate, pitch, volume);
+    if (!audioBytes || audioBytes.byteLength === 0) return null;
 
-    if (chunks.length === 0) return null;
-
-    const buffer = Buffer.concat(chunks);
-    const base64 = buffer.toString("base64");
+    const base64 = Buffer.from(audioBytes).toString("base64");
     const audioUrl = `data:audio/mpeg;base64,${base64}`;
     const wordCount = cleanText.split(/\s+/).filter(Boolean).length;
     const duration = Math.max(2, Math.round(wordCount * 0.4));

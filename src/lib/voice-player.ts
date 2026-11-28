@@ -16,6 +16,7 @@ export interface VoicePlayerOptions {
   voice?: string;
   rate?: string;
   pitch?: string;
+  mode?: string;
   onSentenceStart?: (sentence: string) => void;
   onSentenceEnd?: (sentence: string) => void;
   onPlaybackEnd?: () => void;
@@ -149,6 +150,7 @@ export class VoicePlayer {
           voice: this.options.voice || "en-US-AvaMultilingualNeural",
           rate: this.options.rate || "+0%",
           pitch: this.options.pitch || "+0Hz",
+          mode: this.options.mode,
         },
         signal
       );

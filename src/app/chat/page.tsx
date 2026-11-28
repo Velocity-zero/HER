@@ -555,6 +555,7 @@ export default function ChatPage() {
   const [speakingMessageId, setSpeakingMessageId] = useState<string | null>(null);
 
   const voicePlayer = useVoicePlayer({
+    mode: conversationMode,
     onPlaybackEnd: () => {
       setSpeakingMessageId(null);
       // Only resume listening if still in call AND user hasn't muted the mic
@@ -654,7 +655,7 @@ export default function ChatPage() {
         if (earbudOpenRef.current) {
           voicePlayerRef.current.speakText(greetingText);
         }
-      }, 700);
+      }, 350);
     }
   }, [voicePlayer, speechRec, messages, endCall]);
 
@@ -666,7 +667,9 @@ export default function ChatPage() {
   const extractMemoryRef = useRef<(msgs: Message[]) => void>(() => {});
   extractMemoryRef.current = (msgs: Message[]) => {
     const userMsgs = msgs.filter((m) => m.role === "user");
-    if (userMsgs.length < 3) return;
+    const totalUserChars = userMsgs.reduce((acc, m) => acc + m.content.trim().length, 0);
+    // Allow short 1-2 turn chats to persist meaningful personal details across conversations
+    if (userMsgs.length < 1 || totalUserChars < 15) return;
 
     // Build recent context for ranked memory retrieval
     const recentCtxForMemory = msgs.slice(-4).map((m) => m.content).join(" ").slice(0, 300);
@@ -1709,9 +1712,9 @@ export default function ChatPage() {
         }, accessTokenRef.current).catch(() => {});
       }
 
-      // ── Periodic memory extraction (every ~10 user messages) ──
+      // ── Periodic memory extraction (early at turn 2, then every 4 user turns) ──
       const totalUserMsgs = updatedMessages.filter((m) => m.role === "user").length;
-      if (totalUserMsgs > 0 && totalUserMsgs % 5 === 0) {
+      if (totalUserMsgs === 2 || (totalUserMsgs > 2 && totalUserMsgs % 4 === 0)) {
         extractMemoryRef.current(updatedMessages);
       }
 

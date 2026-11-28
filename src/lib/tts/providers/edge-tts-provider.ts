@@ -28,6 +28,7 @@ export class EdgeTTSProvider implements TTSModelProvider {
           rate: options.rate || "+0%",
           pitch: options.pitch || "+0Hz",
           volume: options.volume || "+0%",
+          ...(options.mode ? { mode: options.mode } : {}),
         }),
         signal,
       });

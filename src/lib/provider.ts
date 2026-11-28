@@ -12,7 +12,7 @@
 import { ModelMessage } from "./types";
 import { router, isIncompleteSentence as routerIsIncomplete, formatMigrationAuditLog as routerFormatAudit } from "./providers/Router";
 import { DEFAULT_NVIDIA_CHAT_MODEL, DEFAULT_NVIDIA_BASE_URL } from "./providers/NvidiaProvider";
-import { ExtendedAuditParams } from "./providers/types";
+import { ExtendedAuditParams, ProviderOptions } from "./providers/types";
 
 // ── Backward-Compatible Constants & Types ──────────────────
 
@@ -29,18 +29,22 @@ export const formatMigrationAuditLog = routerFormatAudit;
 /**
  * Generate HER's reply using the Provider Router.
  *
- * Tries Primary Provider (OpenCode Zen), automatically falls back
- * to Secondary Provider (NVIDIA Build) if primary fails.
+ * Tries Primary Provider, automatically falls back
+ * to Secondary Provider if primary fails.
  */
-export async function generateReply(messages: ModelMessage[]): Promise<string> {
-  return router.generate(messages);
+export async function generateReply(
+  messages: ModelMessage[],
+  options?: ProviderOptions
+): Promise<string> {
+  return router.generate(messages, options);
 }
 
 /**
  * Generate HER's reply as a stream of text chunks using the Provider Router.
  */
 export async function* generateStreamReply(
-  messages: ModelMessage[]
+  messages: ModelMessage[],
+  options?: ProviderOptions
 ): AsyncGenerator<string> {
-  yield* router.stream(messages);
+  yield* router.stream(messages, options);
 }

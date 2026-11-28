@@ -22,8 +22,10 @@ import { validateApiRequest, checkBodySize } from "@/lib/api-auth";
 
 const NVIDIA_VISION_URL =
   "https://integrate.api.nvidia.com/v1/chat/completions";
-const NVIDIA_VISION_MODEL =
-  process.env.NVIDIA_VISION_MODEL || "meta/llama-3.2-11b-vision-instruct";
+const DEFAULT_NVIDIA_VISION_MODEL = "nvidia/nemotron-3.5-super-vl-120b-a12b";
+const NVIDIA_VISION_FALLBACK_MODELS = [
+  "nvidia/nemotron-3.5-super-vl-120b-a12b",
+];
 
 const DEFAULT_PROMPT = "Describe this image.";
 
@@ -98,21 +100,50 @@ export async function POST(req: NextRequest) {
       },
     ];
 
-    const res = await fetch(NVIDIA_VISION_URL, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify({
-        model: NVIDIA_VISION_MODEL,
+    const envVisionModel = process.env.NVIDIA_VISION_MODEL?.trim();
+    const visionCandidates = Array.from(
+      new Set([
+        ...(envVisionModel && !envVisionModel.includes("llama-3.2-11b-vision") ? [envVisionModel] : []),
+        DEFAULT_NVIDIA_VISION_MODEL,
+        ...NVIDIA_VISION_FALLBACK_MODELS,
+      ])
+    );
+
+    let res: Response | null = null;
+    for (const visionModel of visionCandidates) {
+      const payload: Record<string, unknown> = {
+        model: visionModel,
         messages,
         max_tokens: 512,
         temperature: 0.2,
         top_p: 0.7,
         stream: false,
-      }),
-    });
+      };
+      if (visionModel.includes("nemotron")) {
+        payload.chat_template_kwargs = { enable_thinking: false };
+      }
+      const attemptRes = await fetch(NVIDIA_VISION_URL, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(25_000),
+      });
+      res = attemptRes;
+      if (attemptRes.ok || (attemptRes.status !== 404 && attemptRes.status !== 410)) {
+        break;
+      }
+    }
+
+    if (!res) {
+      const msg = await generateSoftError(
+        "vision model unavailable",
+        "couldn't read that image — try another one?"
+      );
+      return NextResponse.json({ error: msg }, { status: 502 });
+    }
 
     if (!res.ok) {
       const errBody = await res.text().catch(() => "");

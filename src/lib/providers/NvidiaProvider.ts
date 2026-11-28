@@ -20,14 +20,46 @@ import { ChatProvider, ProviderCapabilities, ProviderOptions } from "./types";
  * 7. meta/llama-3.2-90b-vision-instruct (90B high-capacity vision)
  */
 export const RECOMMENDED_NVIDIA_CHAT_MODELS = [
-  "meta/llama-3.2-11b-vision-instruct",
-  "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
   "nvidia/nemotron-3.5-lightning-30b-a3b",
-  "google/diffusiongemma-26b-a4b-it",
-  "nvidia/nemotron-3-super-120b-a12b",
-  "nvidia/nemotron-3-ultra-550b-a55b",
-  "meta/llama-3.2-90b-vision-instruct",
+  "nvidia/nemotron-3.5-bolt-e4b",
+  "nvidia/nemotron-3.5-super-vl-120b-a12b",
+  "minimaxai/minimax-m3.1-flash",
+  "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
 ];
+
+function isModelUnavailableError(status: number, errBody: string): boolean {
+  if (status === 404 || status === 410) return true;
+  const lower = errBody.toLowerCase();
+  return (
+    lower.includes("not found") ||
+    lower.includes("end of life") ||
+    lower.includes("no longer available")
+  );
+}
+
+function buildModelBody(
+  model: string,
+  messages: ModelMessage[],
+  options: ProviderOptions,
+  stream: boolean
+): Record<string, unknown> {
+  const payload: Record<string, unknown> = {
+    model,
+    messages: messages.map((m) => ({ role: m.role, content: m.content })),
+    max_tokens: options.max_tokens ?? 1024,
+    temperature: options.temperature ?? 0.72,
+    top_p: options.top_p ?? 0.9,
+    frequency_penalty: options.frequency_penalty ?? 0,
+    presence_penalty: options.presence_penalty ?? 0,
+    stream,
+  };
+  // Disable hidden chain-of-thought on Nemotron models so replies start streaming
+  // immediately without burning latency or max_tokens in reasoning_content.
+  if (model.includes("nemotron")) {
+    payload.chat_template_kwargs = { enable_thinking: false };
+  }
+  return payload;
+}
 
 export const DEFAULT_NVIDIA_CHAT_MODEL = RECOMMENDED_NVIDIA_CHAT_MODELS[0];
 export const NVIDIA_CHAT_MODEL = DEFAULT_NVIDIA_CHAT_MODEL;
@@ -116,16 +148,7 @@ export class NvidiaProvider implements ChatProvider {
             "Content-Type": "application/json",
             Authorization: `Bearer ${apiKey}`,
           },
-          body: JSON.stringify({
-            model: currentModel,
-            messages: messages.map((m) => ({ role: m.role, content: m.content })),
-            max_tokens: options.max_tokens ?? 2048,
-            temperature: options.temperature ?? 0.7,
-            top_p: options.top_p ?? 0.9,
-            frequency_penalty: options.frequency_penalty ?? 0,
-            presence_penalty: options.presence_penalty ?? 0,
-            stream: false,
-          }),
+          body: JSON.stringify(buildModelBody(currentModel, messages, options, false)),
           signal: AbortSignal.timeout(timeoutMs),
         });
 
@@ -133,7 +156,7 @@ export class NvidiaProvider implements ChatProvider {
           const errBody = await res.text().catch(() => "");
           console.error(`[NVIDIA] HTTP ${res.status} (${currentModel}):`, errBody);
 
-          if (res.status === 404 || errBody.toLowerCase().includes("not found")) {
+          if (isModelUnavailableError(res.status, errBody)) {
             const nextModel = this.switchNextModel(currentModel);
             if (nextModel && attempt < maxAttempts) {
               continue;
@@ -198,16 +221,7 @@ export class NvidiaProvider implements ChatProvider {
             "Content-Type": "application/json",
             Authorization: `Bearer ${apiKey}`,
           },
-          body: JSON.stringify({
-            model: currentModel,
-            messages: messages.map((m) => ({ role: m.role, content: m.content })),
-            max_tokens: options.max_tokens ?? 2048,
-            temperature: options.temperature ?? 0.7,
-            top_p: options.top_p ?? 0.9,
-            frequency_penalty: options.frequency_penalty ?? 0,
-            presence_penalty: options.presence_penalty ?? 0,
-            stream: true,
-          }),
+          body: JSON.stringify(buildModelBody(currentModel, messages, options, true)),
           signal: AbortSignal.timeout(timeoutMs),
         });
 
@@ -215,7 +229,7 @@ export class NvidiaProvider implements ChatProvider {
           const errBody = await res.text().catch(() => "");
           console.error(`[NVIDIA] Stream HTTP ${res.status} (${currentModel}):`, errBody);
 
-          if (res.status === 404 || errBody.toLowerCase().includes("not found")) {
+          if (isModelUnavailableError(res.status, errBody)) {
             const nextModel = this.switchNextModel(currentModel);
             if (nextModel && attempt < maxAttempts) {
               continue;

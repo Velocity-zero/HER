@@ -265,7 +265,7 @@ test.describe("Satyabhama (HER) End-to-End Application Suite", () => {
     // Mute toggles UI and stops listening cleanly
     const muteBtn = page.getByRole("button", { name: /^mute$/i });
     await muteBtn.click();
-    await expect(page.getByText("microphone muted · tap unmute below")).toBeVisible();
+    await expect(page.getByRole("button", { name: /^unmute$/i })).toBeVisible();
 
     // Voice selector opens with Satya's Voice and lets user pick Jenny
     await page.getByRole("button", { name: /^voice$/i }).click();
@@ -275,10 +275,12 @@ test.describe("Satyabhama (HER) End-to-End Application Suite", () => {
 
     // Toggle captions off & on
     const ccBtn = page.getByRole("button", { name: /captions/i });
+    const captionParagraph = page.locator("main p").first();
+    await expect(captionParagraph).toBeVisible();
     await ccBtn.click();
-    await expect(page.getByText("microphone muted · tap unmute below")).toBeHidden();
+    await expect(captionParagraph).toBeHidden();
     await ccBtn.click();
-    await expect(page.getByText("microphone muted · tap unmute below")).toBeVisible();
+    await expect(captionParagraph).toBeVisible();
 
     // End call -> modal closes and mic track was stopped
     await hangupBtn.click();
@@ -519,5 +521,144 @@ test.describe("Satyabhama (HER) End-to-End Application Suite", () => {
     await expect(page.getByText("still talking to you while that renders!")).toBeVisible();
     // Studio image finishes and lands in the conversation cleanly
     await expect(page.getByAltText("Generated image")).toBeVisible({ timeout: 5000 });
+  });
+
+  test("13. Photo recognition uploads user image to /api/vision and renders Satya's natural reaction", async ({ page }) => {
+    await setupChatMocks(page);
+
+    let visionRequestBody: { image?: string; prompt?: string } | null = null;
+    await page.route(/\/api\/vision(\?|$)/, async (route) => {
+      visionRequestBody = route.request().postDataJSON() as { image?: string; prompt?: string };
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          message: "oh wait that lighting is actually gorgeous, did you just take that?",
+        }),
+      });
+    });
+
+    await gotoChatReady(page);
+
+    const pngBase64 = TINY_PNG_DATA_URL.split(",")[1];
+    const fileInput = page.locator('input[type="file"]').first();
+    await fileInput.setInputFiles({
+      name: "sunset-walk.png",
+      mimeType: "image/png",
+      buffer: Buffer.from(pngBase64, "base64"),
+    });
+
+    const composer = page.getByPlaceholder("talk to me…");
+    await composer.fill("what do you think of this shot?");
+    await composer.press("Enter");
+
+    await expect(
+      page.getByText("oh wait that lighting is actually gorgeous, did you just take that?")
+    ).toBeVisible({ timeout: 5000 });
+
+    expect(visionRequestBody).not.toBeNull();
+    expect(visionRequestBody?.image).toMatch(/^data:image\//);
+    expect(visionRequestBody?.prompt).toContain("what do you think of this shot?");
+  });
+
+  test("14. Cross-chat memory extracts personal facts early and carries context into a new chat", async ({ page }) => {
+    await setupChatMocks(page);
+
+    let extracted = false;
+    const chatPayloads: Array<{ memoryContext?: string; messages?: Array<{ content: string }> }> = [];
+
+    await page.route(/\/api\/memory\/extract(\?|$)/, async (route) => {
+      extracted = true;
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ extracted: 1 }),
+      });
+    });
+
+    await page.route(/\/api\/memory(\?|$)/, async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          memoryContext: extracted ? "User has a golden retriever named Mochi." : null,
+        }),
+      });
+    });
+
+    await page.route(/\/api\/chat(\?|$)/, async (route) => {
+      const payload = route.request().postDataJSON() as {
+        memoryContext?: string;
+        messages?: Array<{ content: string }>;
+      };
+      chatPayloads.push(payload);
+      const reply = payload.memoryContext?.includes("Mochi")
+        ? "let me guess — Mochi is waiting by the door again?"
+        : "aww that sounds adorable, tell me more!";
+      await route.fulfill({
+        status: 200,
+        contentType: "text/plain; charset=utf-8",
+        body: reply,
+      });
+    });
+
+    await gotoChatReady(page);
+    const composer = page.getByPlaceholder("talk to me…");
+
+    // Turn 1 & Turn 2 in Chat 1 -> triggers early turn-2 memory extraction + memoryContext refresh
+    await composer.fill("I have a golden retriever named Mochi who loves sunset walks.");
+    await composer.press("Enter");
+    await expect(page.getByText("aww that sounds adorable, tell me more!")).toBeVisible();
+
+    await composer.fill("He literally just stole my running socks again today.");
+    await composer.press("Enter");
+    await expect(page.getByText("He literally just stole my running socks again today.")).toBeVisible();
+
+    // Wait briefly for fire-and-forget extraction + memory refresh to settle
+    await expect.poll(() => extracted, { timeout: 4000 }).toBe(true);
+
+    // Start a fresh conversation (Start Over -> Sure?)
+    await page.getByRole("button", { name: /start over/i }).click();
+    await page.getByRole("button", { name: /confirm clear conversation/i }).click();
+
+    // Chat 2 should carry Mochi into /api/chat memoryContext
+    await composer.fill("Guess who is sitting by the door right now?");
+    await composer.press("Enter");
+    await expect(page.getByText("let me guess — Mochi is waiting by the door again?")).toBeVisible();
+    expect(chatPayloads[chatPayloads.length - 1]?.memoryContext).toContain("Mochi");
+  });
+
+  test("15. Expressive voice mode forwards active conversation mode to /api/tts during phone call", async ({ page }) => {
+    await setupChatMocks(page);
+
+    const ttsBodies: Array<{ text?: string; voice?: string; mode?: string }> = [];
+    await page.route(/\/api\/tts(\?|$)/, async (route) => {
+      ttsBodies.push(route.request().postDataJSON() as { text?: string; voice?: string; mode?: string });
+      await route.fulfill({
+        status: 200,
+        contentType: "audio/mpeg",
+        headers: {
+          "X-TTS-Engine": "gemini-3.8-tts",
+          "X-TTS-Emotion": "comfort",
+        },
+        body: Buffer.alloc(0),
+      });
+    });
+
+    await gotoChatReady(page);
+
+    // Select comfort mode before placing call
+    const comfortBtn = page.getByRole("button", { name: "comfort", exact: true });
+    await comfortBtn.click();
+    await expect(comfortBtn).toHaveAttribute("data-active", "true");
+
+    // Open phone call -> pickup greeting fires after 350ms with mode="comfort"
+    await page.locator("header").getByRole("button", { name: /call satya/i }).click();
+    await expect.poll(() => ttsBodies.length, { timeout: 4000 }).toBeGreaterThan(0);
+    expect(ttsBodies[0]?.mode).toBe("comfort");
+
+    // End call cleanly
+    await page.getByTitle("End phone call (Esc)").click();
+    await expect(page.getByTitle("End phone call (Esc)")).toBeHidden();
   });
 });
