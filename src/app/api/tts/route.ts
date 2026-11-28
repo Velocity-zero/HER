@@ -6,6 +6,10 @@ import {
   inferConversationalProsody,
 } from "@/lib/voice-styles";
 import { streamEdgeTTSDirect } from "@/lib/edge-tts-direct";
+import {
+  synthesizeGroqOrpheusTTS,
+  SATYA_ORPHEUS_VOICE,
+} from "@/lib/groq-orpheus-tts";
 import { validateApiRequest, checkBodySize } from "@/lib/api-auth";
 
 export const runtime = "nodejs";
@@ -255,13 +259,37 @@ async function handleTTSRequest(
         "Cache-Control": "public, max-age=86400, stale-while-revalidate=604800",
         "X-Audio-Cache": "HIT",
         "X-TTS-Engine": cached.engine,
-        "X-TTS-Voice": voice,
+        "X-TTS-Voice": cached.engine === "groq-orpheus" ? SATYA_ORPHEUS_VOICE : voice,
         "X-TTS-Emotion": cached.emotion,
       },
     });
   }
 
-  // 4. Open progressive Edge Neural v2 stream & pull the FIRST chunk before returning HTTP 200
+  // 4. Primary ultra-fast engine: Groq Orpheus v1 English (`autumn`, ~350-550ms)
+  // Automatically falls back cleanly (with 60s circuit-breaker) if terms are not yet accepted.
+  const orpheusAudio = await synthesizeGroqOrpheusTTS(textToSynthesize, emotion);
+  if (orpheusAudio && orpheusAudio.byteLength > 0) {
+    addToCache(cacheKey, {
+      buffer: orpheusAudio,
+      contentType: "audio/wav",
+      engine: "groq-orpheus",
+      emotion,
+    });
+    return new Response(orpheusAudio as unknown as BodyInit, {
+      status: 200,
+      headers: {
+        "Content-Type": "audio/wav",
+        "Content-Length": String(orpheusAudio.byteLength),
+        "Cache-Control": "public, max-age=86400, stale-while-revalidate=604800",
+        "X-Audio-Cache": "MISS",
+        "X-TTS-Engine": "groq-orpheus",
+        "X-TTS-Voice": SATYA_ORPHEUS_VOICE,
+        "X-TTS-Emotion": emotion,
+      },
+    });
+  }
+
+  // 5. Fallback progressive Edge Neural v2 stream & pull the FIRST chunk before returning HTTP 200
   await acquireTTSSlot();
   let slotReleased = false;
   const releaseOnce = () => {

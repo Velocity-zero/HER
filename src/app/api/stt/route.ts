@@ -50,6 +50,24 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ transcript: "" });
     }
 
+    // 0ms PCM silence short-circuit for 16-bit WAV buffers: prevents Whisper from
+    // hallucinating "Thank you." or foreign subtitles on dead-silent mic buffers.
+    const isWavHeader = audioBuffer.subarray(0, 4).toString("ascii") === "RIFF";
+    if (isWavHeader && audioBuffer.length > 44) {
+      let maxAbs = 0;
+      const pcmStart = 44;
+      for (let i = pcmStart; i + 1 < audioBuffer.length; i += 2) {
+        const sample = Math.abs(audioBuffer.readInt16LE(i));
+        if (sample > maxAbs) {
+          maxAbs = sample;
+          if (maxAbs >= 80) break; // Non-silent speech present (~0.0024 amplitude)
+        }
+      }
+      if (maxAbs < 80) {
+        return NextResponse.json({ transcript: "", provider: "silence-filter" });
+      }
+    }
+
     const groqApiKey = process.env.GROQ_API_KEY?.trim();
 
     // ── Engine 1: Groq Whisper Cloud Engine (Ultra-fast, ~150ms) ──

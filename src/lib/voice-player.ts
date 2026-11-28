@@ -447,8 +447,12 @@ export class VoicePlayer {
             }
 
             if (!firstRead.done && firstRead.value && firstRead.value.byteLength > 0) {
-              // Fast path for live streams: play progressively on chunk 1 via MediaSource
+              // Fast path for live MP3 streams: play progressively on chunk 1 via MediaSource.
+              // WAV responses (e.g. fast Groq Orpheus) decode directly via AudioContext.decodeAudioData.
+              const contentType = (res.headers.get("content-type") || "").toLowerCase();
+              const isMpegStream = contentType.includes("audio/mpeg") || contentType.includes("audio/mp3");
               const canStreamMSE =
+                isMpegStream &&
                 !isCacheHit &&
                 typeof MediaSource !== "undefined" &&
                 typeof MediaSource.isTypeSupported === "function" &&

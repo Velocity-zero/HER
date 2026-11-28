@@ -328,6 +328,9 @@ test("/api/stt — filters out high no_speech_prob Whisper silence hallucination
   try {
     const fakeWav = new Uint8Array(128);
     fakeWav.set([0x52, 0x49, 0x46, 0x46]); // RIFF
+    // Add non-zero PCM sample so silence short-circuit passes through to Whisper response filter
+    fakeWav[44] = 0x00;
+    fakeWav[45] = 0x10;
     const req = new NextRequest("http://localhost:3000/api/stt", {
       method: "POST",
       headers: { "Content-Type": "audio/wav" },
@@ -338,6 +341,131 @@ test("/api/stt — filters out high no_speech_prob Whisper silence hallucination
     const json = (await res.json()) as { transcript: string };
     assert.equal(json.transcript, "", "Silent hallucination segment must be suppressed");
   } finally {
+    globalThis.fetch = origFetch;
+    if (origKey === undefined) delete process.env.GROQ_API_KEY;
+    else process.env.GROQ_API_KEY = origKey;
+  }
+});
+
+test("/api/stt — short-circuits dead-silent WAV buffers in 0ms without calling Whisper", async () => {
+  const { POST } = await import("../../src/app/api/stt/route");
+  const { NextRequest } = await import("next/server");
+  const origFetch = globalThis.fetch;
+  const origKey = process.env.GROQ_API_KEY;
+  process.env.GROQ_API_KEY = "gsk_test_stt";
+
+  let fetchCalled = false;
+  globalThis.fetch = (async () => {
+    fetchCalled = true;
+    throw new Error("Should not call Whisper on silent WAV");
+  }) as typeof fetch;
+
+  try {
+    const silentWav = new Uint8Array(128);
+    silentWav.set([0x52, 0x49, 0x46, 0x46]); // RIFF + all-zero PCM
+    const req = new NextRequest("http://localhost:3000/api/stt", {
+      method: "POST",
+      headers: { "Content-Type": "audio/wav" },
+      body: silentWav,
+    });
+    const res = await POST(req);
+    assert.equal(res.status, 200);
+    const json = (await res.json()) as { transcript: string; provider?: string };
+    assert.equal(json.transcript, "");
+    assert.equal(json.provider, "silence-filter");
+    assert.equal(fetchCalled, false);
+  } finally {
+    globalThis.fetch = origFetch;
+    if (origKey === undefined) delete process.env.GROQ_API_KEY;
+    else process.env.GROQ_API_KEY = origKey;
+  }
+});
+
+test("Groq Orpheus TTS — chunks under 200 chars, stitches WAVs cleanly, and handles terms cooldown", async () => {
+  const {
+    splitForOrpheus,
+    formatOrpheusInput,
+    concatWavBuffers,
+    synthesizeGroqOrpheusTTS,
+    resetOrpheusCooldown,
+    isOrpheusInCooldown,
+    SATYA_ORPHEUS_VOICE,
+  } = await import("../../src/lib/groq-orpheus-tts");
+
+  assert.equal(SATYA_ORPHEUS_VOICE, "autumn");
+
+  const longText =
+    "There is just something about the sound of rain tapping on the window that makes the whole world feel smaller and safer, like you are tucked away in your own warm little bubble. Honestly I could listen to that for hours while drinking hot tea.";
+  const chunks = splitForOrpheus(longText);
+  assert.ok(chunks.length >= 2, "Long message should split cleanly into <= 200 char chunks");
+  for (const [idx, c] of chunks.entries()) {
+    const formatted = formatOrpheusInput(c, "comfort", idx === 0);
+    assert.ok(formatted.length <= 198, `Formatted chunk exceeded 198 chars: ${formatted.length}`);
+  }
+
+  // Helper to build a minimal valid 16-bit mono 24kHz WAV
+  const makeWav = (pcmBytes: number[]) => {
+    const out = new Uint8Array(44 + pcmBytes.length);
+    const v = new DataView(out.buffer);
+    const ws = (off: number, s: string) => {
+      for (let i = 0; i < s.length; i++) out[off + i] = s.charCodeAt(i);
+    };
+    ws(0, "RIFF");
+    v.setUint32(4, 36 + pcmBytes.length, true);
+    ws(8, "WAVE");
+    ws(12, "fmt ");
+    v.setUint32(16, 16, true);
+    v.setUint16(20, 1, true);
+    v.setUint16(22, 1, true);
+    v.setUint32(24, 24000, true);
+    v.setUint32(28, 48000, true);
+    v.setUint16(32, 2, true);
+    v.setUint16(34, 16, true);
+    ws(36, "data");
+    v.setUint32(40, pcmBytes.length, true);
+    out.set(pcmBytes, 44);
+    return out;
+  };
+
+  const stitched = concatWavBuffers([makeWav([1, 2, 3, 4]), makeWav([5, 6, 7, 8])]);
+  assert.ok(stitched);
+  assert.equal(stitched.byteLength, 44 + 8);
+  assert.deepEqual(Array.from(stitched.subarray(44)), [1, 2, 3, 4, 5, 6, 7, 8]);
+
+  // Verify live synthesis path + WAV stitching + voice=autumn
+  const origFetch = globalThis.fetch;
+  const origKey = process.env.GROQ_API_KEY;
+  process.env.GROQ_API_KEY = "gsk_orpheus_test";
+  resetOrpheusCooldown();
+
+  const seenBodies: Array<Record<string, unknown>> = [];
+  globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+    seenBodies.push(JSON.parse(String(init?.body || "{}")) as Record<string, unknown>);
+    return new Response(makeWav([10, 20, 30, 40]), {
+      status: 200,
+      headers: { "Content-Type": "audio/wav" },
+    });
+  }) as typeof fetch;
+
+  try {
+    const audio = await synthesizeGroqOrpheusTTS(longText, "comfort");
+    assert.ok(audio && audio.byteLength > 44);
+    assert.equal(seenBodies[0].voice, "autumn");
+    assert.equal(seenBodies[0].model, "canopylabs/orpheus-v1-english");
+    assert.ok(String(seenBodies[0].input).startsWith("[softly] "));
+
+    // Verify terms-required triggers cooldown without throwing
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ error: { code: "model_terms_required" } }), {
+        status: 400,
+        headers: { "Content-Type": "application/json" },
+      })) as typeof fetch;
+
+    const blocked = await synthesizeGroqOrpheusTTS("hello there", "warm");
+    assert.equal(blocked, null);
+    assert.equal(isOrpheusInCooldown(), true);
+  } finally {
+    resetOrpheusCooldown();
     globalThis.fetch = origFetch;
     if (origKey === undefined) delete process.env.GROQ_API_KEY;
     else process.env.GROQ_API_KEY = origKey;
