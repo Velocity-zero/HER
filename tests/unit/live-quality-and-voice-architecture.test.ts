@@ -286,3 +286,57 @@ test("/api/tts — routes through Gemini 3.8 TTS Tier 1 with expressive headers 
     else process.env.GEMINI_API_KEY = origGeminiKey;
   }
 });
+
+test("/api/imagine — retries with original prompt when Flux returns CONTENT_FILTERED on enhanced prompt", async () => {
+  const { generateImageCore } = await import("../../src/app/api/imagine/route");
+  const origFetch = globalThis.fetch;
+  const origKey = process.env.NVIDIA_API_KEY;
+  process.env.NVIDIA_API_KEY = "nvapi-test-key";
+
+  const fluxPrompts: string[] = [];
+  const fakeJpegB64 = "/9j/" + "A".repeat(200);
+
+  globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+    const urlStr = String(url);
+    const body = JSON.parse(String(init?.body || "{}")) as Record<string, unknown>;
+
+    // Prompt enhancer call
+    if (urlStr.includes("integrate.api.nvidia.com")) {
+      return new Response(
+        JSON.stringify({
+          choices: [{ message: { content: "A dramatic shot on 35mm film of a sunset over calm waves" } }],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }
+
+    // Flux image generation call
+    fluxPrompts.push(String(body.prompt));
+    if (fluxPrompts.length === 1) {
+      return new Response(
+        JSON.stringify({ artifacts: [{ base64: "", finishReason: "CONTENT_FILTERED" }] }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }
+    return new Response(
+      JSON.stringify({ artifacts: [{ base64: fakeJpegB64, finishReason: "SUCCESS" }] }),
+      { status: 200, headers: { "Content-Type": "application/json" } }
+    );
+  }) as typeof fetch;
+
+  try {
+    const result = await generateImageCore({
+      prompt: "warm sunset over ocean waves",
+      mode: "create",
+      aspect_ratio: "1:1",
+    });
+
+    assert.ok(result.image?.startsWith("data:image/jpeg;base64,"), "Should recover and return generated JPEG");
+    assert.equal(fluxPrompts.length, 2, "Should retry once without prompt enhancement");
+    assert.equal(fluxPrompts[1], "warm sunset over ocean waves");
+  } finally {
+    globalThis.fetch = origFetch;
+    if (origKey === undefined) delete process.env.NVIDIA_API_KEY;
+    else process.env.NVIDIA_API_KEY = origKey;
+  }
+});

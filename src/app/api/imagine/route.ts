@@ -442,6 +442,43 @@ export async function generateImageCore(
   const { image: base64Image, shape: matchedShape } = extractBase64Image(data);
 
   if (!base64Image) {
+    const firstArtifact = Array.isArray(data?.artifacts)
+      ? (data.artifacts[0] as Record<string, unknown> | undefined)
+      : undefined;
+    const finishReason = typeof firstArtifact?.finishReason === "string"
+      ? firstArtifact.finishReason
+      : "";
+
+    // Flux.2 Klein occasionally false-positives CONTENT_FILTERED on verbose
+    // LLM-enhanced prompts (e.g. photography terms like "shot on 35mm").
+    // Retry once with the clean unenhanced original prompt before giving up.
+    if (finishReason === "CONTENT_FILTERED" && !opts.skipEnhancement && finalPrompt !== originalPrompt) {
+      console.warn(
+        `[HER Imagine] ${model.id} returned CONTENT_FILTERED on enhanced prompt — retrying with original prompt`
+      );
+      return generateImageCore({ ...opts, skipEnhancement: true });
+    }
+
+    if (finishReason === "CONTENT_FILTERED") {
+      if (model.mode === "create" && !opts.skipFallback) {
+        const fallbackModelId = model.id === "flux-2-klein-4b" ? "flux-1-dev" : "flux-2-klein-4b";
+        console.warn(
+          `[HER Imagine] ${model.id} returned CONTENT_FILTERED — falling back to ${fallbackModelId}`
+        );
+        return generateImageCore({
+          ...opts,
+          modelId: fallbackModelId,
+          skipEnhancement: true,
+          skipFallback: true,
+        });
+      }
+      return {
+        image: null,
+        error: "That image prompt triggered the safety filter — try phrasing it a little differently?",
+        status: 422,
+      };
+    }
+
     console.error(
       `[HER Imagine] Unexpected response shape (${model.id}): Keys: ${Object.keys(data).join(", ")}`
     );
