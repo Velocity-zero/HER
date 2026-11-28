@@ -30,6 +30,8 @@ interface QueuedItem {
   text: string;
   /** Raw text with prosody/paralinguistic tags preserved for /api/tts */
   ttsText: string;
+  /** Progressive HTTP Response promise for real-time MP3 streaming (~700ms TTFB) */
+  streamResponsePromise?: Promise<Response | null>;
   bufferPromise?: Promise<AudioBuffer | null>;
   buffer?: AudioBuffer | null;
 }
@@ -57,6 +59,8 @@ export class VoicePlayer {
   private audioCtx: AudioContext | null = null;
   private analyser: AnalyserNode | null = null;
   private currentSource: AudioBufferSourceNode | null = null;
+  private activeAudioEl: HTMLAudioElement | null = null;
+  private activeObjectUrl: string | null = null;
   private queue: QueuedItem[] = [];
   private isPlaying = false;
   private abortController: AbortController | null = null;
@@ -131,15 +135,235 @@ export class VoicePlayer {
     };
 
     const mySession = this.sessionId;
+    const useProgressiveCloud =
+      typeof window !== "undefined" &&
+      ttsManager.getActiveProvider().id === "edge-neural";
 
-    // Prefetch audio buffer in the background immediately via decoupled TTSManager
-    item.bufferPromise = this.fetchAndDecodeAudio(ttsText, this.abortController.signal, 0, mySession);
+    if (useProgressiveCloud) {
+      // Fire POST /api/tts immediately so MP3 chunks begin streaming right away
+      item.streamResponsePromise = this.fetchTTSStream(
+        ttsText,
+        this.abortController.signal,
+        mySession
+      );
+    } else {
+      // Custom/mock provider path via decoupled TTSManager
+      item.bufferPromise = this.fetchAndDecodeAudio(
+        ttsText,
+        this.abortController.signal,
+        0,
+        mySession
+      );
+    }
 
     this.queue.push(item);
 
     if (!this.isPlaying) {
       this.processQueue(mySession);
     }
+  }
+
+  /**
+   * Fires POST /api/tts and resolves as soon as HTTP headers arrive (~500–800ms TTFB),
+   * without waiting for the entire MP3 clip to finish synthesizing.
+   */
+  private async fetchTTSStream(
+    text: string,
+    signal: AbortSignal,
+    mySession: number
+  ): Promise<Response | null> {
+    try {
+      if (signal.aborted || mySession !== this.sessionId) return null;
+      const res = await fetch("/api/tts", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          text,
+          voice: this.options.voice || "en-US-AvaMultilingualNeural",
+          rate: this.options.rate || "+0%",
+          pitch: this.options.pitch || "+0Hz",
+          ...(this.options.mode ? { mode: this.options.mode } : {}),
+        }),
+        signal,
+      });
+      if (!res.ok || signal.aborted || mySession !== this.sessionId) return null;
+      return res;
+    } catch (err: unknown) {
+      if ((err as Error)?.name === "AbortError" || signal.aborted || mySession !== this.sessionId) {
+        return null;
+      }
+      console.warn("[VoicePlayer] Stream fetch error:", err);
+      return null;
+    }
+  }
+
+  /**
+   * Plays a progressive audio/mpeg ReadableStream via MediaSource (Chrome/Edge/Android)
+   * so audio begins playing on the very first chunk (~700ms) while remaining audio streams in.
+   * Returns true if playback started/finished cleanly, or false to fall back to AudioBuffer.
+   */
+  private async playProgressiveMediaSource(
+    firstChunk: Uint8Array,
+    reader: ReadableStreamDefaultReader<Uint8Array>,
+    displayText: string,
+    mySession: number,
+    signal?: AbortSignal
+  ): Promise<boolean> {
+    if (
+      typeof MediaSource === "undefined" ||
+      typeof MediaSource.isTypeSupported !== "function" ||
+      !MediaSource.isTypeSupported("audio/mpeg")
+    ) {
+      return false;
+    }
+
+    const ctx = this.initAudioContext();
+    if (ctx.state === "suspended") {
+      await ctx.resume().catch(() => {});
+    }
+    if (mySession !== this.sessionId || signal?.aborted) return true;
+
+    const mediaSource = new MediaSource();
+    const objectUrl = URL.createObjectURL(mediaSource);
+    const audio = new Audio();
+    audio.src = objectUrl;
+    audio.preload = "auto";
+    this.activeAudioEl = audio;
+    this.activeObjectUrl = objectUrl;
+
+    // Route through Web Audio AnalyserNode so the Phone Call AudioAura pulses live
+    try {
+      if (this.analyser) {
+        const mediaSrcNode = ctx.createMediaElementSource(audio);
+        mediaSrcNode.connect(this.analyser);
+      }
+    } catch {
+      // Fallback: audio still plays directly to speakers
+    }
+
+    let startedCaption = false;
+    const markStarted = () => {
+      if (!startedCaption && mySession === this.sessionId) {
+        startedCaption = true;
+        this.options.onSentenceStart?.(displayText);
+      }
+    };
+
+    const cleanupAudio = () => {
+      try {
+        audio.pause();
+        audio.removeAttribute("src");
+        audio.load();
+      } catch {}
+      if (this.activeAudioEl === audio) this.activeAudioEl = null;
+      if (this.activeObjectUrl === objectUrl) {
+        URL.revokeObjectURL(objectUrl);
+        this.activeObjectUrl = null;
+      }
+    };
+
+    return await new Promise<boolean>((resolve) => {
+      let settled = false;
+      const finish = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
+        signal?.removeEventListener("abort", onAbort);
+        cleanupAudio();
+        resolve(ok);
+      };
+
+      const onAbort = () => {
+        reader.cancel().catch(() => {});
+        finish(true);
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+
+      audio.onplaying = markStarted;
+      audio.onended = () => finish(true);
+      audio.onerror = () => finish(startedCaption);
+
+      mediaSource.addEventListener(
+        "sourceopen",
+        async () => {
+          if (mySession !== this.sessionId || signal?.aborted) {
+            finish(true);
+            return;
+          }
+
+          let sourceBuffer: SourceBuffer;
+          try {
+            sourceBuffer = mediaSource.addSourceBuffer("audio/mpeg");
+          } catch {
+            finish(false);
+            return;
+          }
+
+          const appendChunk = (chunk: Uint8Array): Promise<void> =>
+            new Promise((resAppend, rejAppend) => {
+              if (mySession !== this.sessionId || signal?.aborted || mediaSource.readyState !== "open") {
+                resAppend();
+                return;
+              }
+              const onEnd = () => {
+                sourceBuffer.removeEventListener("updateend", onEnd);
+                sourceBuffer.removeEventListener("error", onErr);
+                resAppend();
+              };
+              const onErr = (e: Event) => {
+                sourceBuffer.removeEventListener("updateend", onEnd);
+                sourceBuffer.removeEventListener("error", onErr);
+                rejAppend(e);
+              };
+              sourceBuffer.addEventListener("updateend", onEnd);
+              sourceBuffer.addEventListener("error", onErr);
+              try {
+                const copy = new Uint8Array(chunk.byteLength);
+                copy.set(chunk);
+                sourceBuffer.appendBuffer(copy);
+              } catch (e) {
+                sourceBuffer.removeEventListener("updateend", onEnd);
+                sourceBuffer.removeEventListener("error", onErr);
+                rejAppend(e);
+              }
+            });
+
+          try {
+            // Append first MP3 chunk and start playback IMMEDIATELY (~700ms!)
+            await appendChunk(firstChunk);
+            if (mySession !== this.sessionId || signal?.aborted) {
+              finish(true);
+              return;
+            }
+            markStarted();
+            const playPromise = audio.play();
+            if (playPromise) {
+              playPromise.catch(() => {
+                // Autoplay blocked or aborted
+                if (mySession !== this.sessionId) finish(true);
+              });
+            }
+
+            // Continue streaming remaining MP3 chunks seamlessly into SourceBuffer
+            while (mySession === this.sessionId && !signal?.aborted) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              if (value && value.byteLength > 0) {
+                await appendChunk(value);
+              }
+            }
+
+            if (mediaSource.readyState === "open" && !sourceBuffer.updating) {
+              try {
+                mediaSource.endOfStream();
+              } catch {}
+            }
+          } catch {
+            finish(startedCaption);
+          }
+        },
+        { once: true }
+      );
+    });
   }
 
   /**
@@ -206,27 +430,105 @@ export class VoicePlayer {
       if (!current) break;
 
       try {
-        let buffer = current.buffer;
-        if (!buffer && current.bufferPromise) {
-          buffer = await current.bufferPromise;
-          current.buffer = buffer;
-        }
+        if (current.streamResponsePromise) {
+          const res = await current.streamResponsePromise;
+          if (mySession !== this.sessionId || this.abortController?.signal.aborted) {
+            break;
+          }
 
-        if (mySession !== this.sessionId || this.abortController?.signal.aborted) {
-          break;
-        }
+          if (res && res.body) {
+            const isCacheHit = res.headers.get("x-audio-cache") === "HIT";
+            const reader = res.body.getReader();
+            const firstRead = await reader.read();
 
-        if (buffer) {
-          this.options.onSentenceStart?.(current.text);
-          await this.playBuffer(buffer, mySession);
-          if (mySession !== this.sessionId) break;
-          this.options.onSentenceEnd?.(current.text);
-        } else if (mySession === this.sessionId && !this.abortController?.signal.aborted) {
-          // Graceful browser SpeechSynthesis fallback when /api/tts is unavailable
-          this.options.onSentenceStart?.(current.text);
-          await this.speakWithBrowserFallback(current.text, this.abortController?.signal);
-          if (mySession !== this.sessionId) break;
-          this.options.onSentenceEnd?.(current.text);
+            if (mySession !== this.sessionId || this.abortController?.signal.aborted) {
+              reader.cancel().catch(() => {});
+              break;
+            }
+
+            if (!firstRead.done && firstRead.value && firstRead.value.byteLength > 0) {
+              // Fast path for live streams: play progressively on chunk 1 via MediaSource
+              const canStreamMSE =
+                !isCacheHit &&
+                typeof MediaSource !== "undefined" &&
+                typeof MediaSource.isTypeSupported === "function" &&
+                MediaSource.isTypeSupported("audio/mpeg");
+
+              let playedProgressively = false;
+              if (canStreamMSE) {
+                playedProgressively = await this.playProgressiveMediaSource(
+                  firstRead.value,
+                  reader,
+                  current.text,
+                  mySession,
+                  this.abortController?.signal
+                );
+              }
+
+              if (playedProgressively) {
+                if (mySession !== this.sessionId) break;
+                this.options.onSentenceEnd?.(current.text);
+              } else {
+                // Collect full buffer (cache HIT or Safari) and play via Web Audio
+                const chunks: Uint8Array[] = [firstRead.value];
+                while (mySession === this.sessionId && !this.abortController?.signal.aborted) {
+                  const next = await reader.read();
+                  if (next.done) break;
+                  if (next.value && next.value.byteLength > 0) chunks.push(next.value);
+                }
+                if (mySession !== this.sessionId || this.abortController?.signal.aborted) break;
+                const totalLen = chunks.reduce((a, c) => a + c.byteLength, 0);
+                const merged = new Uint8Array(totalLen);
+                let off = 0;
+                for (const c of chunks) {
+                  merged.set(c, off);
+                  off += c.byteLength;
+                }
+                const ctx = this.initAudioContext();
+                if (ctx.state === "suspended") await ctx.resume().catch(() => {});
+                const audioBuffer = await ctx.decodeAudioData(merged.buffer.slice(0));
+                if (mySession !== this.sessionId) break;
+                this.options.onSentenceStart?.(current.text);
+                await this.playBuffer(audioBuffer, mySession);
+                if (mySession !== this.sessionId) break;
+                this.options.onSentenceEnd?.(current.text);
+              }
+            } else if (mySession === this.sessionId && !this.abortController?.signal.aborted) {
+              // Empty audio body (e.g. headless test mock) -> graceful fallback
+              this.options.onSentenceStart?.(current.text);
+              await this.speakWithBrowserFallback(current.text, this.abortController?.signal);
+              if (mySession !== this.sessionId) break;
+              this.options.onSentenceEnd?.(current.text);
+            }
+          } else if (mySession === this.sessionId && !this.abortController?.signal.aborted) {
+            this.options.onSentenceStart?.(current.text);
+            await this.speakWithBrowserFallback(current.text, this.abortController?.signal);
+            if (mySession !== this.sessionId) break;
+            this.options.onSentenceEnd?.(current.text);
+          }
+        } else {
+          let buffer = current.buffer;
+          if (!buffer && current.bufferPromise) {
+            buffer = await current.bufferPromise;
+            current.buffer = buffer;
+          }
+
+          if (mySession !== this.sessionId || this.abortController?.signal.aborted) {
+            break;
+          }
+
+          if (buffer) {
+            this.options.onSentenceStart?.(current.text);
+            await this.playBuffer(buffer, mySession);
+            if (mySession !== this.sessionId) break;
+            this.options.onSentenceEnd?.(current.text);
+          } else if (mySession === this.sessionId && !this.abortController?.signal.aborted) {
+            // Graceful browser SpeechSynthesis fallback when /api/tts is unavailable
+            this.options.onSentenceStart?.(current.text);
+            await this.speakWithBrowserFallback(current.text, this.abortController?.signal);
+            if (mySession !== this.sessionId) break;
+            this.options.onSentenceEnd?.(current.text);
+          }
         }
       } catch (playErr) {
         console.error("[VoicePlayer] Playback error:", playErr);
@@ -379,6 +681,25 @@ export class VoicePlayer {
     if (this.abortController) {
       this.abortController.abort();
       this.abortController = null;
+    }
+
+    if (this.activeAudioEl) {
+      try {
+        this.activeAudioEl.onended = null;
+        this.activeAudioEl.onerror = null;
+        this.activeAudioEl.onplaying = null;
+        this.activeAudioEl.pause();
+        this.activeAudioEl.removeAttribute("src");
+        this.activeAudioEl.load();
+      } catch {}
+      this.activeAudioEl = null;
+    }
+
+    if (this.activeObjectUrl) {
+      try {
+        URL.revokeObjectURL(this.activeObjectUrl);
+      } catch {}
+      this.activeObjectUrl = null;
     }
 
     if (this.currentSource) {

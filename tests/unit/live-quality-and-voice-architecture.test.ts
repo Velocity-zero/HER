@@ -306,3 +306,40 @@ test("/api/imagine — retries with original prompt when Flux returns CONTENT_FI
     else process.env.NVIDIA_API_KEY = origKey;
   }
 });
+
+test("/api/stt — filters out high no_speech_prob Whisper silence hallucinations", async () => {
+  const { POST } = await import("../../src/app/api/stt/route");
+  const { NextRequest } = await import("next/server");
+  const origFetch = globalThis.fetch;
+  const origKey = process.env.GROQ_API_KEY;
+  process.env.GROQ_API_KEY = "gsk_test_stt";
+
+  globalThis.fetch = (async () =>
+    new Response(
+      JSON.stringify({
+        text: "Thank you.",
+        segments: [
+          { text: "Thank you.", no_speech_prob: 0.92, avg_logprob: -1.4 },
+        ],
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } }
+    )) as typeof fetch;
+
+  try {
+    const fakeWav = new Uint8Array(128);
+    fakeWav.set([0x52, 0x49, 0x46, 0x46]); // RIFF
+    const req = new NextRequest("http://localhost:3000/api/stt", {
+      method: "POST",
+      headers: { "Content-Type": "audio/wav" },
+      body: fakeWav,
+    });
+    const res = await POST(req);
+    assert.equal(res.status, 200);
+    const json = (await res.json()) as { transcript: string };
+    assert.equal(json.transcript, "", "Silent hallucination segment must be suppressed");
+  } finally {
+    globalThis.fetch = origFetch;
+    if (origKey === undefined) delete process.env.GROQ_API_KEY;
+    else process.env.GROQ_API_KEY = origKey;
+  }
+});

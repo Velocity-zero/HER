@@ -219,6 +219,8 @@ export function useSpeechRecognition({
       });
 
       if (res.ok) {
+        // If call ended / mic stopped while STT was in-flight, drop the stale transcript
+        if (!streamRef.current) return;
         const data = await res.json();
         const text = (data.transcript || "").trim();
         if (text) {

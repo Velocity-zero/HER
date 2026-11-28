@@ -63,7 +63,7 @@ export async function POST(req: NextRequest) {
         const audioBlob = new Blob([new Uint8Array(audioBuffer)], { type: mimeType });
         groqFormData.append("file", audioBlob, fileName);
         groqFormData.append("model", "whisper-large-v3-turbo");
-        groqFormData.append("response_format", "json");
+        groqFormData.append("response_format", "verbose_json");
         groqFormData.append("temperature", "0.0");
 
         const groqRes = await fetch("https://api.groq.com/openai/v1/audio/transcriptions", {
@@ -75,8 +75,24 @@ export async function POST(req: NextRequest) {
         });
 
         if (groqRes.ok) {
-          const data = await groqRes.json();
-          const text = (data.text || "").trim();
+          const data = (await groqRes.json()) as {
+            text?: string;
+            segments?: Array<{ text?: string; no_speech_prob?: number; avg_logprob?: number }>;
+          };
+
+          // Filter out Whisper silence/noise hallucinations (high no_speech_prob or very low logprob)
+          let text = "";
+          if (Array.isArray(data.segments) && data.segments.length > 0) {
+            const validSegments = data.segments.filter(
+              (seg) =>
+                (typeof seg.no_speech_prob !== "number" || seg.no_speech_prob < 0.6) &&
+                (typeof seg.avg_logprob !== "number" || seg.avg_logprob > -1.1)
+            );
+            text = validSegments.map((s) => (s.text || "").trim()).filter(Boolean).join(" ").trim();
+          } else {
+            text = (data.text || "").trim();
+          }
+
           return NextResponse.json({ transcript: text, provider: "groq" });
         } else {
           const errText = await groqRes.text().catch(() => "");

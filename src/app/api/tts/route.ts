@@ -5,7 +5,7 @@ import {
   processSpeechText,
   inferConversationalProsody,
 } from "@/lib/voice-styles";
-import { synthesizeEdgeTTSDirect } from "@/lib/edge-tts-direct";
+import { streamEdgeTTSDirect } from "@/lib/edge-tts-direct";
 import { validateApiRequest, checkBodySize } from "@/lib/api-auth";
 
 export const runtime = "nodejs";
@@ -136,29 +136,6 @@ function releaseTTSSlot(): void {
 }
 
 /**
- * Primary fast engine: Direct Node.js Microsoft Edge Neural HD v2 (Ava Multilingual Neural).
- * Consistent single female voice, ~250–750ms synthesis, unlimited free usage (no daily cap),
- * and fully Vercel serverless compatible.
- */
-async function runDirectEdgeTTS(
-  text: string,
-  voice: string,
-  rate: string,
-  pitch: string,
-  volume: string
-): Promise<Uint8Array | null> {
-  await acquireTTSSlot();
-  try {
-    return await synthesizeEdgeTTSDirect(text, voice, rate, pitch, volume, 8000);
-  } catch (err) {
-    console.warn("[TTS EdgeDirect] Synthesis error:", err);
-    return null;
-  } finally {
-    releaseTTSSlot();
-  }
-}
-
-/**
  * Local dev fallback only: Python edge_tts subprocess.
  */
 async function runPythonEdgeTTS(
@@ -215,118 +192,232 @@ async function runPythonEdgeTTS(
   }
 }
 
+interface TTSRequestParams {
+  rawText: unknown;
+  mode?: string;
+  baseRate?: string;
+  basePitch?: string;
+}
+
 /**
- * POST /api/tts
- * Body: { text: string, voice?: string, rate?: string, pitch?: string, mode?: string }
- * Returns audio/mpeg binary stream using Satya's single consistent warm female voice.
+ * Shared progressive streaming TTS handler for both POST /api/tts and GET /api/tts.
+ * Streams MP3 frames directly to the browser the instant Microsoft Edge sends them
+ * (~500–800ms TTFB regardless of message length), then caches the full buffer for instant replays.
  */
-export async function POST(req: NextRequest) {
+async function handleTTSRequest(
+  req: NextRequest,
+  params: TTSRequestParams
+): Promise<Response> {
+  const auth = await validateApiRequest(req);
+  if (auth.error) return auth.error;
+
+  const { rawText, mode = "", baseRate = "+0%", basePitch = "+0Hz" } = params;
+
+  if (!rawText || typeof rawText !== "string" || !rawText.trim()) {
+    return NextResponse.json(
+      { error: "Text is required for speech synthesis" },
+      { status: 400 }
+    );
+  }
+
+  // 1. Process any explicit style tags and paralinguistics
+  const processed = processSpeechText(rawText, baseRate, basePitch);
+  const clean = cleanTextForSpeech(processed.cleanText);
+  if (!clean) {
+    return NextResponse.json(
+      { error: "Text contained only symbols/formatting" },
+      { status: 400 }
+    );
+  }
+
+  // 2. Infer conversational emotion & subtle human prosody
+  const inferred = inferConversationalProsody(clean, mode || undefined);
+  const hasExplicitCallerProsody = baseRate !== "+0%" || basePitch !== "+0Hz";
+  const useInferred = !processed.detectedStyle && !hasExplicitCallerProsody;
+
+  const rate = useInferred ? inferred.rate : processed.rate;
+  const pitch = useInferred ? inferred.pitch : processed.pitch;
+  const volume = useInferred ? inferred.volume : processed.volume;
+  const emotion = processed.detectedStyle || inferred.emotion;
+
+  const textToSynthesize = clean.slice(0, 1200);
+  const voice = DEFAULT_VOICE;
+  const cacheKey = getCacheKey(voice, mode || "default", rate, pitch, volume, textToSynthesize);
+
+  // 3. Check memory cache (instant HIT)
+  const cached = getFromCache(cacheKey);
+  if (cached) {
+    return new Response(cached.buffer as unknown as BodyInit, {
+      status: 200,
+      headers: {
+        "Content-Type": cached.contentType,
+        "Content-Length": String(cached.buffer.byteLength),
+        "Cache-Control": "public, max-age=86400, stale-while-revalidate=604800",
+        "X-Audio-Cache": "HIT",
+        "X-TTS-Engine": cached.engine,
+        "X-TTS-Voice": voice,
+        "X-TTS-Emotion": cached.emotion,
+      },
+    });
+  }
+
+  // 4. Open progressive Edge Neural v2 stream & pull the FIRST chunk before returning HTTP 200
+  await acquireTTSSlot();
+  let slotReleased = false;
+  const releaseOnce = () => {
+    if (!slotReleased) {
+      slotReleased = true;
+      releaseTTSSlot();
+    }
+  };
+
   try {
-    const auth = await validateApiRequest(req);
-    if (auth.error) return auth.error;
+    let iterator = streamEdgeTTSDirect(textToSynthesize, voice, rate, pitch, volume, 18000)[
+      Symbol.asyncIterator
+    ]();
+    let first = await iterator.next();
 
-    const sizeError = checkBodySize(req);
-    if (sizeError) return sizeError;
-
-    const body = await req.json().catch(() => ({}));
-    const rawText = body.text;
-    const mode = typeof body.mode === "string" ? body.mode : "";
-    const baseRate = body.rate || "+0%";
-    const basePitch = body.pitch || "+0Hz";
-
-    if (!rawText || typeof rawText !== "string" || !rawText.trim()) {
-      return NextResponse.json(
-        { error: "Text is required for speech synthesis" },
-        { status: 400 }
-      );
+    // Retry once immediately on transient handshake drop before first byte
+    if (first.done || !first.value || first.value.byteLength === 0) {
+      await iterator.return?.(undefined).catch(() => {});
+      iterator = streamEdgeTTSDirect(textToSynthesize, voice, rate, pitch, volume, 18000)[
+        Symbol.asyncIterator
+      ]();
+      first = await iterator.next();
     }
 
-    // 1. Process any explicit style tags and paralinguistics
-    const processed = processSpeechText(rawText, baseRate, basePitch);
-    const clean = cleanTextForSpeech(processed.cleanText);
-    if (!clean) {
-      return NextResponse.json(
-        { error: "Text contained only symbols/formatting" },
-        { status: 400 }
-      );
-    }
+    if (!first.done && first.value && first.value.byteLength > 0) {
+      const firstChunk = first.value;
+      const collected: Uint8Array[] = [firstChunk];
 
-    // 2. Infer conversational emotion & subtle human prosody
-    const inferred = inferConversationalProsody(clean, mode || undefined);
-    const hasExplicitCallerProsody = baseRate !== "+0%" || basePitch !== "+0Hz";
-    const useInferred = !processed.detectedStyle && !hasExplicitCallerProsody;
+      const stream = new ReadableStream<Uint8Array>({
+        async start(controller) {
+          try {
+            controller.enqueue(firstChunk);
+            while (true) {
+              const { done, value } = await iterator.next();
+              if (done) break;
+              if (value && value.byteLength > 0) {
+                collected.push(value);
+                controller.enqueue(value);
+              }
+            }
+            // Populate cache with the complete MP3 once stream finishes cleanly
+            const totalLen = collected.reduce((acc, c) => acc + c.byteLength, 0);
+            if (totalLen > 0) {
+              const merged = new Uint8Array(totalLen);
+              let offset = 0;
+              for (const c of collected) {
+                merged.set(c, offset);
+                offset += c.byteLength;
+              }
+              addToCache(cacheKey, {
+                buffer: merged,
+                contentType: "audio/mpeg",
+                engine: "edge-neural-v2-stream",
+                emotion,
+              });
+            }
+            controller.close();
+          } catch (streamErr) {
+            console.warn("[TTS Stream] Upstream error:", streamErr);
+            controller.close();
+          } finally {
+            releaseOnce();
+          }
+        },
+        async cancel() {
+          await iterator.return?.(undefined).catch(() => {});
+          releaseOnce();
+        },
+      });
 
-    const rate = useInferred ? inferred.rate : processed.rate;
-    const pitch = useInferred ? inferred.pitch : processed.pitch;
-    const volume = useInferred ? inferred.volume : processed.volume;
-    const emotion = processed.detectedStyle || inferred.emotion;
-
-    // Limit chunk length to prevent abuse
-    const textToSynthesize = clean.slice(0, 1200);
-    // Always enforce Satya's single consistent warm female voice
-    const voice = DEFAULT_VOICE;
-    const cacheKey = getCacheKey(voice, mode || "default", rate, pitch, volume, textToSynthesize);
-
-    // 3. Check memory cache
-    const cached = getFromCache(cacheKey);
-    if (cached) {
-      return new Response(cached.buffer as unknown as BodyInit, {
+      return new Response(stream, {
         status: 200,
         headers: {
-          "Content-Type": cached.contentType,
-          "Content-Length": String(cached.buffer.byteLength),
-          "Cache-Control": "public, max-age=86400, stale-while-revalidate=604800",
-          "X-Audio-Cache": "HIT",
-          "X-TTS-Engine": cached.engine,
+          "Content-Type": "audio/mpeg",
+          "Cache-Control": "no-store",
+          "X-Audio-Cache": "MISS",
+          "X-TTS-Engine": "edge-neural-v2-stream",
           "X-TTS-Voice": voice,
-          "X-TTS-Emotion": cached.emotion,
+          "X-TTS-Emotion": emotion,
         },
       });
     }
+  } catch (err) {
+    console.warn("[TTS EdgeDirect] Stream init error:", err);
+  }
+  releaseOnce();
 
-    // 4. Direct Edge Neural HD v2 (zero daily cap, single voice, fast fresh WS)
-    let audioBuffer = await runDirectEdgeTTS(textToSynthesize, voice, rate, pitch, volume);
-    let engineUsed = "edge-neural-v2";
-
-    // Retry once immediately on transient network glitch with same voice
-    if (!audioBuffer) {
-      audioBuffer = await runDirectEdgeTTS(textToSynthesize, voice, rate, pitch, volume);
-    }
-
-    // Local dev fallback only
-    if (!audioBuffer) {
-      audioBuffer = await runPythonEdgeTTS(textToSynthesize, voice, rate, pitch, volume);
-      if (audioBuffer) engineUsed = "edge-python";
-    }
-
-    if (!audioBuffer || audioBuffer.byteLength === 0) {
-      return NextResponse.json(
-        { error: "Failed to synthesize speech" },
-        { status: 502 }
-      );
-    }
-
+  // 5. Local dev fallback only (Python edge_tts)
+  const pyAudio = await runPythonEdgeTTS(textToSynthesize, voice, rate, pitch, volume);
+  if (pyAudio && pyAudio.byteLength > 0) {
     addToCache(cacheKey, {
-      buffer: audioBuffer,
+      buffer: pyAudio,
       contentType: "audio/mpeg",
-      engine: engineUsed,
+      engine: "edge-python",
       emotion,
     });
-
-    return new Response(audioBuffer as unknown as BodyInit, {
+    return new Response(pyAudio as unknown as BodyInit, {
       status: 200,
       headers: {
         "Content-Type": "audio/mpeg",
-        "Content-Length": String(audioBuffer.byteLength),
+        "Content-Length": String(pyAudio.byteLength),
         "Cache-Control": "public, max-age=86400, stale-while-revalidate=604800",
         "X-Audio-Cache": "MISS",
-        "X-TTS-Engine": engineUsed,
+        "X-TTS-Engine": "edge-python",
         "X-TTS-Voice": voice,
         "X-TTS-Emotion": emotion,
       },
     });
+  }
+
+  return NextResponse.json(
+    { error: "Failed to synthesize speech" },
+    { status: 502 }
+  );
+}
+
+/**
+ * POST /api/tts
+ * Body: { text: string, voice?: string, rate?: string, pitch?: string, mode?: string }
+ */
+export async function POST(req: NextRequest) {
+  try {
+    const sizeError = checkBodySize(req);
+    if (sizeError) return sizeError;
+
+    const body = await req.json().catch(() => ({}));
+    return await handleTTSRequest(req, {
+      rawText: body.text,
+      mode: typeof body.mode === "string" ? body.mode : "",
+      baseRate: typeof body.rate === "string" ? body.rate : "+0%",
+      basePitch: typeof body.pitch === "string" ? body.pitch : "+0Hz",
+    });
   } catch (err) {
     console.error("[TTS Route Error]:", err);
+    return NextResponse.json(
+      { error: "Internal error in speech synthesis" },
+      { status: 500 }
+    );
+  }
+}
+
+/**
+ * GET /api/tts?text=...&mode=...
+ * Enables native progressive HTMLAudioElement streaming on Safari/iOS.
+ */
+export async function GET(req: NextRequest) {
+  try {
+    const { searchParams } = req.nextUrl;
+    return await handleTTSRequest(req, {
+      rawText: searchParams.get("text") || "",
+      mode: searchParams.get("mode") || "",
+      baseRate: searchParams.get("rate") || "+0%",
+      basePitch: searchParams.get("pitch") || "+0Hz",
+    });
+  } catch (err) {
+    console.error("[TTS GET Route Error]:", err);
     return NextResponse.json(
       { error: "Internal error in speech synthesis" },
       { status: 500 }

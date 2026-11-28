@@ -403,3 +403,140 @@ export async function synthesizeEdgeTTSDirect(
   }
   return null;
 }
+
+/**
+ * Progressive streaming Microsoft Edge Neural TTS v2 generator.
+ * Yields raw MP3 chunks the instant Microsoft sends them (~150-300ms after WS open)
+ * instead of waiting for the entire clip to finish synthesizing.
+ * Automatically retries once on a 403 clock-skew handshake before any chunk is emitted.
+ */
+export async function* streamEdgeTTSDirect(
+  text: string,
+  voice: string,
+  rate = "+0%",
+  pitch = "+0Hz",
+  volume = "+0%",
+  timeoutMs = 18000
+): AsyncGenerator<Uint8Array> {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const connectionId = crypto.randomBytes(16).toString("hex");
+    const gec = generateSecMsGecV2();
+    const url = `${WSS_URL}&ConnectionId=${connectionId}&Sec-MS-GEC=${gec}&Sec-MS-GEC-Version=${SEC_MS_GEC_VERSION}`;
+    const muid = crypto.randomBytes(16).toString("hex").toUpperCase();
+
+    const queue: Uint8Array[] = [];
+    let notify: (() => void) | null = null;
+    let done = false;
+    let retryWithSkew = false;
+    let emittedAny = false;
+
+    const wake = () => {
+      const fn = notify;
+      notify = null;
+      fn?.();
+    };
+
+    const ws = new WebSocket(url, {
+      headers: {
+        Pragma: "no-cache",
+        "Cache-Control": "no-cache",
+        Origin: "chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold",
+        "User-Agent":
+          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36 Edg/143.0.0.0",
+        "Accept-Encoding": "gzip, deflate, br, zstd",
+        "Accept-Language": "en-US,en;q=0.9",
+        Cookie: `muid=${muid};`,
+      },
+      handshakeTimeout: Math.min(timeoutMs, 6000),
+    });
+
+    const closeAll = () => {
+      done = true;
+      clearTimeout(timer);
+      try {
+        ws.close();
+      } catch {}
+      wake();
+    };
+
+    const timer = setTimeout(closeAll, timeoutMs);
+
+    ws.on("unexpected-response", (_req, res) => {
+      if (res.statusCode === 403 && res.headers.date && !emittedAny && attempt === 0) {
+        const serverSec = Date.parse(res.headers.date) / 1000;
+        if (!Number.isNaN(serverSec)) {
+          clockSkewSeconds += serverSec - (Date.now() / 1000 + clockSkewSeconds);
+          retryWithSkew = true;
+        }
+      }
+      closeAll();
+    });
+
+    ws.on("open", () => {
+      const timestamp = new Date().toUTCString();
+      ws.send(
+        `X-Timestamp:${timestamp}\r\n` +
+          `Content-Type:application/json; charset=utf-8\r\n` +
+          `Path:speech.config\r\n\r\n` +
+          `{"context":{"synthesis":{"audio":{"metadataoptions":{"sentenceBoundaryEnabled":"false","wordBoundaryEnabled":"false"},"outputFormat":"audio-24khz-48kbitrate-mono-mp3"}}}}\r\n`
+      );
+      const requestId = crypto.randomBytes(16).toString("hex");
+      const ssml = buildSsml(text, voice, rate, pitch, volume);
+      ws.send(
+        `X-RequestId:${requestId}\r\n` +
+          `Content-Type:application/ssml+xml\r\n` +
+          `X-Timestamp:${timestamp}Z\r\n` +
+          `Path:ssml\r\n\r\n` +
+          ssml
+      );
+    });
+
+    ws.on("message", (raw: Buffer | ArrayBuffer | Buffer[], isBinary: boolean) => {
+      if (isBinary) {
+        const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw as ArrayBuffer);
+        if (buf.length < 2) return;
+        const headerLen = buf.readUInt16BE(0);
+        const headerText = buf.subarray(2, 2 + headerLen).toString("utf8");
+        if (headerText.includes("Path:audio")) {
+          const payload = buf.subarray(2 + headerLen);
+          if (payload.length > 0) {
+            // Copy into an independent Uint8Array so slices stay valid after buffer reuse
+            queue.push(new Uint8Array(payload));
+            wake();
+          }
+        }
+      } else {
+        const str = raw.toString();
+        if (str.includes("Path:turn.end")) {
+          closeAll();
+        }
+      }
+    });
+
+    ws.on("error", closeAll);
+    ws.on("close", closeAll);
+
+    try {
+      while (true) {
+        if (queue.length > 0) {
+          emittedAny = true;
+          yield queue.shift()!;
+          continue;
+        }
+        if (done) break;
+        await new Promise<void>((resolve) => {
+          notify = resolve;
+        });
+      }
+    } finally {
+      clearTimeout(timer);
+      try {
+        ws.close();
+      } catch {}
+    }
+
+    if (emittedAny || !retryWithSkew) {
+      return;
+    }
+  }
+}
