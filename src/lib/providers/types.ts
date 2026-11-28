@@ -21,6 +21,8 @@ export interface ProviderOptions {
   presence_penalty?: number;
   chat_template_kwargs?: Record<string, unknown>;
   stream?: boolean;
+  /** Prefer lowest-TTFT provider (Groq when configured) for real-time voice calls */
+  preferFastProvider?: boolean;
 }
 
 export interface ChatProvider {

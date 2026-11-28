@@ -56,10 +56,12 @@ interface MessageBubbleProps {
   onEdit?: (messageId: string, newContent: string) => void;
   /** Called when user soft-deletes their own message — only applies to role="user" */
   onDelete?: (messageId: string) => void;
-  /** Called to speak/play this message using Edge Neural TTS */
+  /** Called to speak/play this message using Satya's neural voice */
   onSpeak?: (text: string) => void;
   /** Whether this message is currently being spoken/played */
   isSpeaking?: boolean;
+  /** Whether audio is currently loading/synthesizing for this message */
+  isLoadingVoice?: boolean;
   /** Called to stop playback */
   onStopSpeak?: () => void;
 }
@@ -142,6 +144,7 @@ function MessageBubbleInner({
   onDelete,
   onSpeak,
   isSpeaking = false,
+  isLoadingVoice = false,
   onStopSpeak,
 }: MessageBubbleProps) {
   const isUser = message.role === "user";
@@ -844,18 +847,18 @@ function MessageBubbleInner({
                 onClick={(e) => {
                   e.stopPropagation();
                   setShowEmojiTray(false);
-                  if (isSpeaking) {
+                  if (isSpeaking || isLoadingVoice) {
                     onStopSpeak?.();
                   } else {
                     onSpeak(message.content);
                   }
                 }}
                 className={`flex h-8 min-w-[40px] items-center justify-center rounded-full px-2 text-[10px] tracking-[0.03em] transition-all duration-150 active:scale-[0.85] hover:bg-her-surface/60 sm:hidden ${
-                  isSpeaking ? "bg-her-accent/15 text-her-accent font-medium" : "text-her-text-muted/50"
+                  isSpeaking || isLoadingVoice ? "bg-her-accent/15 text-her-accent font-medium" : "text-her-text-muted/50"
                 }`}
-                aria-label={isSpeaking ? "Stop" : "Listen"}
+                aria-label={isSpeaking ? "Stop voice" : isLoadingVoice ? "Cancel loading voice" : "Listen to this message"}
               >
-                {isSpeaking ? "stop" : "listen"}
+                {isSpeaking ? "stop" : isLoadingVoice ? "loading…" : "listen"}
               </button>
             )}
             {/* Edit — user messages only (mobile) */}
@@ -969,24 +972,29 @@ function MessageBubbleInner({
               type="button"
               onClick={(e) => {
                 e.stopPropagation();
-                if (isSpeaking) {
+                if (isSpeaking || isLoadingVoice) {
                   onStopSpeak?.();
                 } else {
                   onSpeak(message.content);
                 }
               }}
               className={`flex items-center gap-1 rounded-full px-2.5 py-1 text-[10px] tracking-[0.03em] transition-all duration-200 active:scale-[0.94] ${
-                isSpeaking
+                isSpeaking || isLoadingVoice
                   ? "bg-her-accent/15 text-her-accent font-medium"
-                  : "text-her-text-muted/35 hover:bg-her-surface/60 hover:text-her-text-muted/55"
+                  : "text-her-text-muted/45 hover:bg-her-surface/60 hover:text-her-text-muted/70"
               }`}
-              aria-label={isSpeaking ? "Stop voice" : "Listen to this message"}
-              title={isSpeaking ? "Stop voice" : "Listen (Neural TTS)"}
+              aria-label={isSpeaking ? "Stop voice" : isLoadingVoice ? "Loading voice, click to cancel" : "Listen to this message"}
+              title={isSpeaking ? "Stop voice" : isLoadingVoice ? "Preparing voice… click to cancel" : "Listen to Satya"}
             >
               {isSpeaking ? (
                 <>
                   <span className="h-1.5 w-1.5 rounded-full bg-her-accent animate-ping" />
                   <span>stop</span>
+                </>
+              ) : isLoadingVoice ? (
+                <>
+                  <span className="h-1.5 w-1.5 rounded-full bg-her-accent/70 animate-pulse" />
+                  <span>loading…</span>
                 </>
               ) : (
                 <>

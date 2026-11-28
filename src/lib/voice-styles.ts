@@ -10,6 +10,12 @@
  * - Automatic extraction of inline tags like [whispering], *sighs*, [laughter], [excited]
  */
 
+/**
+ * Satya's single signature female voice across chat Listen, voice notes, and phone calls.
+ * Microsoft Ava Multilingual Neural HD — warm, natural, emotionally expressive, zero daily cap.
+ */
+export const SATYA_VOICE = "en-US-AvaMultilingualNeural";
+
 export interface VoiceProsodyConfig {
   rate: string;
   pitch: string;
@@ -28,7 +34,7 @@ export interface InferredProsody {
   rate: string;
   pitch: string;
   volume: string;
-  /** Natural acting direction for expressive neural TTS engines (e.g. Gemini 3.8 TTS) */
+  /** Natural acting direction for expressive neural TTS engines */
   actingStyle: string;
 }
 
@@ -190,16 +196,16 @@ export function inferConversationalProsody(
   const t = text.trim();
   const lower = t.toLowerCase();
 
-  // 1. Playful / laughing / teasing cues
+  // 1. Playful / laughing / teasing cues (subtle pitch lift avoids synthetic distortion)
   if (
     /\b(haha|hehe|lmao|lol|hilarious|kidding|teasing|ridiculous|wild|chaotic|no way)\b/.test(lower) ||
     /😂|😄|😆|😜|😏/.test(t)
   ) {
     return {
       emotion: "playful",
-      rate: "+5%",
-      pitch: "+5Hz",
-      volume: "+4%",
+      rate: "+4%",
+      pitch: "+3Hz",
+      volume: "+2%",
       actingStyle: "Speak warmly with a light, playful smile and natural conversational rhythm, as a close friend laughing softly.",
     };
   }
@@ -211,9 +217,9 @@ export function inferConversationalProsody(
   ) {
     return {
       emotion: "excited",
-      rate: "+8%",
-      pitch: "+7Hz",
-      volume: "+6%",
+      rate: "+6%",
+      pitch: "+4Hz",
+      volume: "+4%",
       actingStyle: "Speak with genuine warmth, bright energy, and natural enthusiasm, like a best friend sharing exciting news.",
     };
   }
@@ -227,9 +233,9 @@ export function inferConversationalProsody(
   ) {
     return {
       emotion: "comfort",
-      rate: "-7%",
+      rate: "-5%",
       pitch: "-2Hz",
-      volume: "-4%",
+      volume: "-2%",
       actingStyle: "Speak softly, gently, and unhurriedly with deep warmth and closeness, like comforting someone you care about.",
     };
   }
@@ -244,9 +250,9 @@ export function inferConversationalProsody(
   ) {
     return {
       emotion: "reflective",
-      rate: "-5%",
+      rate: "-4%",
       pitch: "-1Hz",
-      volume: "-2%",
+      volume: "-1%",
       actingStyle: "Speak thoughtfully and intimately at a relaxed pace, with natural pauses and quiet sincerity.",
     };
   }
@@ -255,9 +261,9 @@ export function inferConversationalProsody(
   if (mode === "curious" || /\?$/.test(t)) {
     return {
       emotion: "curious",
-      rate: "+3%",
-      pitch: "+4Hz",
-      volume: "+2%",
+      rate: "+2%",
+      pitch: "+2Hz",
+      volume: "+1%",
       actingStyle: "Speak with genuine curiosity, lightness, and an engaged conversational lift at the end.",
     };
   }
@@ -266,9 +272,9 @@ export function inferConversationalProsody(
   if (mode === "playful") {
     return {
       emotion: "playful",
-      rate: "+4%",
-      pitch: "+4Hz",
-      volume: "+3%",
+      rate: "+3%",
+      pitch: "+2Hz",
+      volume: "+2%",
       actingStyle: "Speak in a lively, warm, slightly teasing tone with relaxed everyday cadence.",
     };
   }
@@ -277,7 +283,7 @@ export function inferConversationalProsody(
   if (/\b(i got you|don't worry|you've got this|all good|we can figure|i'm here)\b/.test(lower)) {
     return {
       emotion: "reassuring",
-      rate: "-3%",
+      rate: "-2%",
       pitch: "+1Hz",
       volume: "+0%",
       actingStyle: "Speak steadily and warmly with calm reassurance and natural human phrasing.",
@@ -287,8 +293,8 @@ export function inferConversationalProsody(
   // 8. Default warm human baseline — subtle natural lift, never dead flat +0% / +0Hz
   return {
     emotion: "warm",
-    rate: "+2%",
-    pitch: "+2Hz",
+    rate: "+1%",
+    pitch: "+1Hz",
     volume: "+0%",
     actingStyle: "Speak naturally, warmly, and conversationally like a close friend on a real phone call — relaxed, intimate, and unscripted.",
   };

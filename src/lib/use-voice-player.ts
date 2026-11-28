@@ -1,8 +1,9 @@
 "use client";
 
 import { useEffect, useRef, useState, useCallback } from "react";
-import { VoicePlayer, VoicePlayerOptions } from "./voice-player";
+import { VoicePlayer } from "./voice-player";
 import { SentenceChunker } from "./sentence-chunker";
+import { SATYA_VOICE } from "./voice-styles";
 
 export interface UseVoicePlayerOptions {
   voice?: string;
@@ -15,25 +16,16 @@ export function useVoicePlayer(options: UseVoicePlayerOptions = {}) {
   const [isPlaying, setIsPlaying] = useState(false);
   const [isSynthesizing, setIsSynthesizing] = useState(false);
   const [currentSentence, setCurrentSentence] = useState("");
-  const [selectedVoice, setSelectedVoiceState] = useState(() => {
-    if (typeof window !== "undefined") {
-      const saved = localStorage.getItem("her-selected-voice");
-      if (saved) return saved;
-    }
-    return options.voice || "en-US-AvaMultilingualNeural";
-  });
+  // Lock Satya to one single consistent warm female voice across all sessions
+  const [selectedVoice, setSelectedVoiceState] = useState(SATYA_VOICE);
 
   const playerRef = useRef<VoicePlayer | null>(null);
   const chunkerRef = useRef<SentenceChunker | null>(null);
 
   const setSelectedVoice = useCallback((voice: string) => {
-    setSelectedVoiceState(voice);
-    if (typeof window !== "undefined") {
-      try {
-        localStorage.setItem("her-selected-voice", voice);
-      } catch {}
-    }
-    playerRef.current?.updateOptions({ voice });
+    void voice;
+    setSelectedVoiceState(SATYA_VOICE);
+    playerRef.current?.updateOptions({ voice: SATYA_VOICE });
   }, []);
 
   // Initialize player and chunker once
@@ -108,17 +100,27 @@ export function useVoicePlayer(options: UseVoicePlayerOptions = {}) {
 
   /**
    * Speak a complete message or text string directly.
+   * Sends normal chat bubbles (<= 450 chars) as ONE single /api/tts request
+   * for seamless natural prosody and minimum latency.
    */
   const speakText = useCallback((text: string) => {
     stopSpeaking();
-    if (!text.trim()) return;
+    const trimmed = text.trim();
+    if (!trimmed) return;
 
+    playerRef.current?.unlockAudio().catch(() => {});
     setIsSynthesizing(true);
-    // Split text into sentences using chunker
+
+    if (trimmed.length <= 450) {
+      playerRef.current?.enqueue(trimmed);
+      return;
+    }
+
+    // Long messages: split into sentence chunks so playback begins quickly
     const chunker = new SentenceChunker((sentence) => {
       playerRef.current?.enqueue(sentence);
     });
-    chunker.push(text);
+    chunker.push(trimmed);
     chunker.flush();
   }, [stopSpeaking]);
 

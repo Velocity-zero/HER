@@ -214,8 +214,10 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // Keep voice call replies crisp and low-latency (2-4 spoken sentences)
-    const providerOptions = body.callMode ? { max_tokens: 220 } : undefined;
+    // Keep voice call replies ultra-fast and crisp (prefer Groq low-TTFT + 220 token cap)
+    const providerOptions = body.callMode
+      ? { max_tokens: 220, preferFastProvider: true }
+      : undefined;
 
     // ── Streaming path ──
     if (wantsStream) {

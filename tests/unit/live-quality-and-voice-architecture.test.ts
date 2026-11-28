@@ -1,6 +1,5 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { NextRequest } from "next/server";
 import {
   inferConversationalProsody,
   formatForExpressiveTTS,
@@ -30,7 +29,7 @@ test("Expressive Voice Prosody — infers non-robotic emotion across modes & tex
 
   const excited = inferConversationalProsody("Wait omg that is so good, congrats!");
   assert.equal(excited.emotion, "excited");
-  assert.equal(excited.rate, "+8%");
+  assert.equal(excited.rate, "+6%");
 
   const comfort = inferConversationalProsody("That sounds really exhausting, I'm right here.");
   assert.equal(comfort.emotion, "comfort");
@@ -172,7 +171,7 @@ test("GroqProvider — sends reasoning_effort=none and parses SSE stream cleanly
   }
 });
 
-test("LLMRouter — uses Groq as NVIDIA fallback when GROQ_API_KEY is configured", () => {
+test("LLMRouter — uses Groq as NVIDIA fallback, and promotes Groq to primary on callMode fast path", () => {
   const origPrimary = process.env.PRIMARY_PROVIDER;
   const origGroq = process.env.GROQ_API_KEY;
   const origNvidia = process.env.NVIDIA_API_KEY;
@@ -183,9 +182,13 @@ test("LLMRouter — uses Groq as NVIDIA fallback when GROQ_API_KEY is configured
 
   try {
     const router = new LLMRouter();
-    const chain = router.resolveProviderChain();
-    assert.equal(chain.primary.providerName, "nvidia");
-    assert.equal(chain.fallback.providerName, "groq");
+    const normalChain = router.resolveProviderChain();
+    assert.equal(normalChain.primary.providerName, "nvidia");
+    assert.equal(normalChain.fallback.providerName, "groq");
+
+    const fastCallChain = router.resolveProviderChain({ preferFastProvider: true });
+    assert.equal(fastCallChain.primary.providerName, "groq");
+    assert.equal(fastCallChain.fallback.providerName, "nvidia");
   } finally {
     if (origPrimary === undefined) delete process.env.PRIMARY_PROVIDER;
     else process.env.PRIMARY_PROVIDER = origPrimary;
@@ -224,67 +227,30 @@ test("Cross-Chat Memory Architecture — ranks and injects cross-chat facts clea
   const memBlock = formatMemoryForPrompt(ranked, { topic: "taking Mochi to the park" });
   assert.ok(memBlock && memBlock.includes("Mochi"));
 
-  const ctx = buildContext(
+  const callCtx = buildContext(
     [{ id: "1", role: "user", content: "Guess who I'm walking right now?", timestamp: Date.now() }],
     { memoryContext: memBlock, callMode: true }
   );
+  const textCtx = buildContext(
+    [{ id: "1", role: "user", content: "Guess who I'm walking right now?", timestamp: Date.now() }],
+    { memoryContext: memBlock, callMode: false }
+  );
 
-  const systemPrompt = ctx[0].content;
+  const systemPrompt = callCtx[0].content;
   assert.ok(systemPrompt.includes("Mochi"), "System prompt must carry cross-chat memory");
   assert.ok(systemPrompt.includes("LIVE PHONE CALL MODE"), "Call mode overlay must activate");
   assert.ok(!systemPrompt.includes("Samantha"), "Companion name must never regress to Samantha");
+  assert.ok(
+    systemPrompt.length < textCtx[0].content.length * 0.5,
+    "Call mode system prompt must be compact (<50% of text prompt) for low-latency prefill"
+  );
 });
 
-test("/api/tts — routes through Gemini 3.8 TTS Tier 1 with expressive headers when GEMINI_API_KEY is set", async () => {
-  const { POST } = await import("../../src/app/api/tts/route");
-  const origFetch = globalThis.fetch;
-  const origGeminiKey = process.env.GEMINI_API_KEY;
-  process.env.GEMINI_API_KEY = "test-gemini-key-123";
-
-  let capturedGeminiBody: Record<string, unknown> = {};
-  const fakeWav = Buffer.from("RIFF\x24\x00\x00\x00WAVEfmt ", "binary").toString("base64");
-
-  globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
-    const urlStr = String(url);
-    if (urlStr.includes("generativelanguage.googleapis.com")) {
-      capturedGeminiBody = JSON.parse(String(init?.body || "{}")) as Record<string, unknown>;
-      return new Response(
-        JSON.stringify({
-          steps: [
-            {
-              type: "model_output",
-              content: [{ type: "audio", data: fakeWav, mime_type: "audio/wav" }],
-            },
-          ],
-        }),
-        { status: 200, headers: { "Content-Type": "application/json" } }
-      );
-    }
-    throw new Error(`Unexpected fetch URL: ${urlStr}`);
-  }) as typeof fetch;
-
-  try {
-    const req = new NextRequest("http://localhost:3000/api/tts", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        text: "haha wait — that actually worked!",
-        voice: "en-US-AvaMultilingualNeural",
-        mode: "playful",
-      }),
-    });
-
-    const res = await POST(req);
-    assert.equal(res.status, 200);
-    assert.equal(res.headers.get("Content-Type"), "audio/wav");
-    assert.equal(res.headers.get("X-TTS-Engine"), "gemini-3.8-tts");
-    assert.equal(res.headers.get("X-TTS-Emotion"), "playful");
-    assert.equal(capturedGeminiBody.model, "gemini-3.8-flash-lite-tts");
-  } finally {
-    globalThis.fetch = origFetch;
-    if (origGeminiKey === undefined) delete process.env.GEMINI_API_KEY;
-    else process.env.GEMINI_API_KEY = origGeminiKey;
-  }
+test("/api/tts — enforces Satya's single consistent warm female voice (en-US-AvaMultilingualNeural)", async () => {
+  const { DEFAULT_VOICE, FALLBACK_VOICE, ALLOWED_VOICES } = await import("../../src/app/api/tts/route");
+  assert.equal(DEFAULT_VOICE, "en-US-AvaMultilingualNeural");
+  assert.equal(FALLBACK_VOICE, "en-US-AvaMultilingualNeural");
+  assert.equal(Object.values(ALLOWED_VOICES).every((v) => v === "en-US-AvaMultilingualNeural"), true);
 });
 
 test("/api/imagine — retries with original prompt when Flux returns CONTENT_FILTERED on enhanced prompt", async () => {

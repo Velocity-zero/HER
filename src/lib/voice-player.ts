@@ -62,6 +62,8 @@ export class VoicePlayer {
   private abortController: AbortController | null = null;
   private options: VoicePlayerOptions;
   private frequencyDataArray: Uint8Array<ArrayBuffer> | null = null;
+  /** Monotonic playback session token — invalidates stale async callbacks immediately on stop() */
+  private sessionId = 0;
 
   constructor(options: VoicePlayerOptions = {}) {
     this.options = options;
@@ -128,13 +130,15 @@ export class VoicePlayer {
       ttsText,
     };
 
+    const mySession = this.sessionId;
+
     // Prefetch audio buffer in the background immediately via decoupled TTSManager
-    item.bufferPromise = this.fetchAndDecodeAudio(ttsText, this.abortController.signal);
+    item.bufferPromise = this.fetchAndDecodeAudio(ttsText, this.abortController.signal, 0, mySession);
 
     this.queue.push(item);
 
     if (!this.isPlaying) {
-      this.processQueue();
+      this.processQueue(mySession);
     }
   }
 
@@ -142,8 +146,15 @@ export class VoicePlayer {
    * Fetches audio buffer from TTSManager and decodes via Web Audio API.
    * Automatically retries once on transient network drops.
    */
-  private async fetchAndDecodeAudio(text: string, signal: AbortSignal, retryCount = 0): Promise<AudioBuffer | null> {
+  private async fetchAndDecodeAudio(
+    text: string,
+    signal: AbortSignal,
+    retryCount = 0,
+    mySession = this.sessionId
+  ): Promise<AudioBuffer | null> {
     try {
+      if (signal.aborted || mySession !== this.sessionId) return null;
+
       const arrayBuffer = await ttsManager.synthesize(
         text,
         {
@@ -155,6 +166,8 @@ export class VoicePlayer {
         signal
       );
 
+      if (signal.aborted || mySession !== this.sessionId) return null;
+
       if (!arrayBuffer || arrayBuffer.byteLength === 0) {
         throw new Error("No audio returned from TTS engine");
       }
@@ -163,16 +176,18 @@ export class VoicePlayer {
       if (ctx.state === "suspended") {
         await ctx.resume().catch(() => {});
       }
+      if (signal.aborted || mySession !== this.sessionId) return null;
+
       // Use slice to avoid detaching buffer issues on WebKit
       const audioBuffer = await ctx.decodeAudioData(arrayBuffer.slice(0));
-      return audioBuffer;
+      return mySession === this.sessionId ? audioBuffer : null;
     } catch (err: unknown) {
-      if ((err as Error)?.name === "AbortError") {
+      if ((err as Error)?.name === "AbortError" || signal.aborted || mySession !== this.sessionId) {
         return null;
       }
-      if (retryCount < 1 && !signal.aborted) {
-        await new Promise((r) => setTimeout(r, 300));
-        return this.fetchAndDecodeAudio(text, signal, retryCount + 1);
+      if (retryCount < 1 && !signal.aborted && mySession === this.sessionId) {
+        await new Promise((r) => setTimeout(r, 200));
+        return this.fetchAndDecodeAudio(text, signal, retryCount + 1, mySession);
       }
       console.warn("[VoicePlayer] TTS synthesis error:", err);
       return null;
@@ -182,11 +197,11 @@ export class VoicePlayer {
   /**
    * Main player loop processing the queue item by item.
    */
-  private async processQueue(): Promise<void> {
-    if (this.isPlaying || this.queue.length === 0) return;
+  private async processQueue(mySession: number): Promise<void> {
+    if (this.isPlaying || this.queue.length === 0 || mySession !== this.sessionId) return;
     this.isPlaying = true;
 
-    while (this.queue.length > 0) {
+    while (this.queue.length > 0 && mySession === this.sessionId) {
       const current = this.queue[0];
       if (!current) break;
 
@@ -197,27 +212,32 @@ export class VoicePlayer {
           current.buffer = buffer;
         }
 
-        if (this.abortController?.signal.aborted) {
+        if (mySession !== this.sessionId || this.abortController?.signal.aborted) {
           break;
         }
 
         if (buffer) {
           this.options.onSentenceStart?.(current.text);
-          await this.playBuffer(buffer);
+          await this.playBuffer(buffer, mySession);
+          if (mySession !== this.sessionId) break;
           this.options.onSentenceEnd?.(current.text);
-        } else if (!this.abortController?.signal.aborted) {
+        } else if (mySession === this.sessionId && !this.abortController?.signal.aborted) {
           // Graceful browser SpeechSynthesis fallback when /api/tts is unavailable
           this.options.onSentenceStart?.(current.text);
           await this.speakWithBrowserFallback(current.text, this.abortController?.signal);
+          if (mySession !== this.sessionId) break;
           this.options.onSentenceEnd?.(current.text);
         }
       } catch (playErr) {
         console.error("[VoicePlayer] Playback error:", playErr);
       }
 
+      if (mySession !== this.sessionId) break;
       // Remove finished item
       this.queue.shift();
     }
+
+    if (mySession !== this.sessionId) return;
 
     this.isPlaying = false;
     this.currentSource = null;
@@ -231,11 +251,13 @@ export class VoicePlayer {
   /**
    * Plays a single Web Audio buffer to completion with watchdog protection.
    */
-  private async playBuffer(buffer: AudioBuffer): Promise<void> {
+  private async playBuffer(buffer: AudioBuffer, mySession: number): Promise<void> {
+    if (mySession !== this.sessionId) return;
     const ctx = this.initAudioContext();
     if (ctx.state === "suspended") {
       await ctx.resume().catch(() => {});
     }
+    if (mySession !== this.sessionId) return;
 
     return new Promise((resolve) => {
       if (!this.analyser) {
@@ -352,6 +374,8 @@ export class VoicePlayer {
    * Stop immediately: cuts off current audio, aborts active fetches, clears queue.
    */
   public stop(): void {
+    this.sessionId += 1;
+
     if (this.abortController) {
       this.abortController.abort();
       this.abortController = null;
@@ -359,6 +383,7 @@ export class VoicePlayer {
 
     if (this.currentSource) {
       try {
+        this.currentSource.onended = null;
         this.currentSource.stop();
         this.currentSource.disconnect();
       } catch {

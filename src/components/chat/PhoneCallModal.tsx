@@ -16,45 +16,10 @@ export interface CallVoice {
 export const CALL_VOICES: CallVoice[] = [
   {
     id: "en-US-AvaMultilingualNeural",
-    name: "Ava",
-    label: "Ava (Neural)",
-    description: "Warm, intimate, breathy & emotionally expressive (Satya)",
+    name: "Satya",
+    label: "Satya",
+    description: "Warm, natural, emotionally expressive female voice",
     previewText: "Hey, I was just thinking about you.",
-  },
-  {
-    id: "en-US-EmmaMultilingualNeural",
-    name: "Emma",
-    label: "Emma (Neural)",
-    description: "Bright, cheerful, natural & upbeat conversational",
-    previewText: "Hi! It's so lovely talking with you today.",
-  },
-  {
-    id: "en-US-JennyNeural",
-    name: "Jenny",
-    label: "Jenny (Neural)",
-    description: "Gentle, calm, soothing & clear companion",
-    previewText: "I'm right here with you. Take your time.",
-  },
-  {
-    id: "en-US-AriaNeural",
-    name: "Aria",
-    label: "Aria (Neural)",
-    description: "Expressive, confident, lively & engaging",
-    previewText: "That's fascinating! Tell me more about that.",
-  },
-  {
-    id: "en-GB-SoniaNeural",
-    name: "Sonia",
-    label: "Sonia (Neural)",
-    description: "Warm British accent, elegant & thoughtful",
-    previewText: "Hello there. Wonderful to hear your voice.",
-  },
-  {
-    id: "en-US-BrianMultilingualNeural",
-    name: "Brian",
-    label: "Brian (Neural)",
-    description: "Deep, relaxed, warm & sincere (Male Companion)",
-    previewText: "Hey, I'm glad you called. How are you doing today?",
   },
 ];
 
@@ -98,8 +63,8 @@ export default function PhoneCallModal({
   isPlayingVoice,
   isSynthesizingVoice = false,
   currentVoiceSentence,
-  selectedVoice,
-  onChangeVoice,
+  selectedVoice: _selectedVoice,
+  onChangeVoice: _onChangeVoice,
   stopVoice,
   onInterrupt,
   getVoiceVolume,
@@ -118,30 +83,15 @@ export default function PhoneCallModal({
   submitTranscript,
   getMicVolume,
 }: PhoneCallModalProps) {
+  void _selectedVoice;
+  void _onChangeVoice;
   const [internalMuted, setInternalMuted] = useState(false);
   const isMuted = controlledMuted ?? internalMuted;
-  const [showVoiceSelect, setShowVoiceSelect] = useState(false);
   const [showCaptions, setShowCaptions] = useState(true);
   const [callDuration, setCallDuration] = useState(0);
   const [callStatus, setCallStatus] = useState<"connecting" | "connected">("connecting");
-  const [previewingVoice, setPreviewingVoice] = useState<string | null>(null);
 
   const durationTimerRef = useRef<NodeJS.Timeout | null>(null);
-  const previewAudioRef = useRef<HTMLAudioElement | null>(null);
-  const previewObjectUrlRef = useRef<string | null>(null);
-
-  const stopPreviewAudio = useCallback(() => {
-    if (previewAudioRef.current) {
-      previewAudioRef.current.pause();
-      previewAudioRef.current.currentTime = 0;
-      previewAudioRef.current = null;
-    }
-    if (previewObjectUrlRef.current) {
-      URL.revokeObjectURL(previewObjectUrlRef.current);
-      previewObjectUrlRef.current = null;
-    }
-    setPreviewingVoice(null);
-  }, []);
 
   // Manage call connection & timer lifecycle (mic start is owned by caller on user gesture)
   useEffect(() => {
@@ -151,10 +101,10 @@ export default function PhoneCallModal({
       setCallDuration(0);
       setCallStatus("connecting");
 
-      // Short connection ramp (400ms) to feel like a real phone call connecting
+      // Short connection ramp (300ms) to feel like a real phone call connecting
       const connTimer = setTimeout(() => {
         setCallStatus("connected");
-      }, 400);
+      }, 300);
 
       // Start duration counter
       durationTimerRef.current = setInterval(() => {
@@ -174,8 +124,6 @@ export default function PhoneCallModal({
       }
       stopListening?.();
       stopVoice();
-      stopPreviewAudio();
-      setShowVoiceSelect(false);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen]);
@@ -254,96 +202,6 @@ export default function PhoneCallModal({
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [isOpen, onClose, isPlayingVoice, isBusyResponding, handleTapToInterrupt, toggleMute, isUserSpeaking, submitTranscript]);
 
-
-  const handleSelectVoice = useCallback(
-    (voiceId: string) => {
-      unlockAudio?.();
-      onChangeVoice(voiceId);
-      setShowVoiceSelect(false);
-      stopPreviewAudio();
-    },
-    [onChangeVoice, unlockAudio, stopPreviewAudio]
-  );
-
-  const handlePreviewVoice = useCallback(
-    async (e: React.MouseEvent, voice: CallVoice) => {
-      e.stopPropagation();
-      e.preventDefault();
-      unlockAudio?.();
-
-      // If already playing this voice, stop it
-      if (previewingVoice === voice.id) {
-        stopPreviewAudio();
-        return;
-      }
-
-      stopPreviewAudio();
-      setPreviewingVoice(voice.id);
-
-      const playAudioUrl = (url: string, isObjectUrl: boolean) => {
-        const audio = new Audio(url);
-        previewAudioRef.current = audio;
-        if (isObjectUrl) previewObjectUrlRef.current = url;
-
-        const finish = () => {
-          setPreviewingVoice((curr) => (curr === voice.id ? null : curr));
-          if (previewAudioRef.current === audio) previewAudioRef.current = null;
-          if (isObjectUrl && previewObjectUrlRef.current === url) {
-            URL.revokeObjectURL(url);
-            previewObjectUrlRef.current = null;
-          }
-        };
-
-        audio.onended = finish;
-        audio.onerror = finish;
-        const playPromise = audio.play();
-        if (playPromise !== undefined) {
-          playPromise.catch(finish);
-        }
-      };
-
-      // Synthesize live preview via /api/tts so preview text matches current persona (cached server-side)
-      try {
-        const res = await fetch("/api/tts", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ text: voice.previewText, voice: voice.id }),
-        });
-        if (res.ok) {
-          const blob = await res.blob();
-          if (blob.size > 0) {
-            const objUrl = URL.createObjectURL(blob);
-            playAudioUrl(objUrl, true);
-            return;
-          }
-        }
-      } catch {
-        // Fall back to static preview asset (non-Ava) or SpeechSynthesis
-      }
-
-      const voiceKey = voice.name.toLowerCase();
-      if (voiceKey !== "ava") {
-        playAudioUrl(`/audio/previews/${voiceKey}.mp3`, false);
-        return;
-      }
-
-      // Final fallback: browser SpeechSynthesis
-      if (typeof window !== "undefined" && "speechSynthesis" in window) {
-        const utter = new SpeechSynthesisUtterance(voice.previewText);
-        utter.onend = () => setPreviewingVoice((curr) => (curr === voice.id ? null : curr));
-        utter.onerror = () => setPreviewingVoice((curr) => (curr === voice.id ? null : curr));
-        window.speechSynthesis.cancel();
-        window.speechSynthesis.speak(utter);
-      } else {
-        setPreviewingVoice(null);
-      }
-    },
-    [previewingVoice, unlockAudio, stopPreviewAudio]
-  );
-
-  // Active voice display name
-  const currentVoiceObj = CALL_VOICES.find((v) => v.id === selectedVoice || selectedVoice.includes(v.name)) || CALL_VOICES[0];
-
   if (!isOpen) return null;
 
   return (
@@ -411,26 +269,8 @@ export default function PhoneCallModal({
           </div>
         </div>
 
-        {/* Right: Voice Settings Button (Mobile & Desktop Accessible) */}
-        <div>
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              unlockAudio?.();
-              setShowVoiceSelect(true);
-            }}
-            className="flex items-center gap-1.5 rounded-full bg-white/10 border border-white/20 px-3 py-1.5 text-xs text-white hover:bg-white/15 active:scale-95 transition-all shadow-sm"
-            title="Switch Satya's voice"
-          >
-            <span className="text-[11px] font-medium tracking-wide">
-              {currentVoiceObj.name}
-            </span>
-            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" className="h-3 w-3 opacity-70">
-              <path fillRule="evenodd" d="M5.23 7.21a.75.75 0 011.06.02L10 11.168l3.71-3.938a.75.75 0 111.08 1.04l-4.25 4.5a.75.75 0 01-1.08 0l-4.25-4.5a.75.75 0 01.02-1.06z" clipRule="evenodd" />
-            </svg>
-          </button>
-        </div>
+        {/* Right spacer keeps Satyabhama title centered */}
+        <div className="h-10 w-10" aria-hidden="true" />
       </header>
 
       {/* ── Main Call Center: Luminous Breathing Audio Aura & Live Subtitles ── */}
@@ -608,25 +448,7 @@ export default function PhoneCallModal({
             </span>
           </button>
 
-          {/* 2. Voice Drawer Toggle */}
-          <button
-            type="button"
-            onClick={() => setShowVoiceSelect(true)}
-            className="flex flex-col items-center gap-1.5 transition-all active:scale-90 text-white/75 hover:text-white"
-            title="Change voice"
-          >
-            <div className="flex h-13 w-13 items-center justify-center rounded-full border border-white/15 bg-white/10 hover:bg-white/15 transition-all">
-              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" className="h-5 w-5">
-                <path d="M7 4a3 3 0 016 0v6a3 3 0 11-6 0V4z" />
-                <path d="M5.5 9.643a.75.75 0 00-1.5 0V10c0 3.06 2.29 5.585 5.25 5.954V17.5h-1.5a.75.75 0 000 1.5h4.5a.75.75 0 000-1.5h-1.5v-1.546A6.001 6.001 0 0016 10v-.357a.75.75 0 00-1.5 0V10a4.5 4.5 0 01-9 0v-.357z" />
-              </svg>
-            </div>
-            <span className="text-[11px] font-light tracking-wider opacity-75">
-              voice
-            </span>
-          </button>
-
-          {/* 3. Live Captions (CC) toggle */}
+          {/* 2. Live Captions (CC) toggle */}
           <button
             type="button"
             onClick={() => setShowCaptions((prev) => !prev)}
@@ -674,105 +496,6 @@ export default function PhoneCallModal({
           </span>
         </div>
       </footer>
-
-      {/* ── Responsive Mobile Voice Selector Drawer / Modal ── */}
-      {showVoiceSelect && (
-        <div
-          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/75 backdrop-blur-md animate-fade-in"
-          onClick={() => setShowVoiceSelect(false)}
-        >
-          <div
-            className="w-full sm:max-w-md max-h-[85vh] sm:max-h-[80vh] flex flex-col rounded-t-3xl sm:rounded-3xl bg-[#1C1411] border border-white/15 p-5 shadow-2xl animate-slide-up"
-            onClick={(e) => e.stopPropagation()}
-          >
-            {/* Drawer Header */}
-            <div className="flex items-center justify-between pb-3 border-b border-white/10">
-              <div>
-                <h2 className="text-base font-semibold text-white tracking-wide">
-                  Satya&apos;s Voice
-                </h2>
-                <p className="text-xs text-white/50 mt-0.5">
-                  Tap any voice to select for the call
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setShowVoiceSelect(false)}
-                className="flex h-8 w-8 items-center justify-center rounded-full bg-white/10 text-white/70 hover:bg-white/20 active:scale-95"
-              >
-                ✕
-              </button>
-            </div>
-
-            {/* Voice List */}
-            <div className="overflow-y-auto py-3 space-y-2 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-              {CALL_VOICES.map((voice) => {
-                const isSelected = selectedVoice === voice.id || selectedVoice.includes(voice.name);
-                const isPreviewing = previewingVoice === voice.id;
-
-                return (
-                  <div
-                    key={voice.id}
-                    onClick={() => handleSelectVoice(voice.id)}
-                    role="button"
-                    tabIndex={0}
-                    className={`flex items-center justify-between rounded-2xl p-3.5 transition-all cursor-pointer active:scale-[0.98] ${
-                      isSelected
-                        ? "bg-[#C95D4A] text-white shadow-lg shadow-[#C95D4A]/25 ring-2 ring-white/30"
-                        : "bg-white/5 text-white/90 hover:bg-white/10 border border-white/5"
-                    }`}
-                  >
-                    <div className="flex-1 pr-3">
-                      <div className="flex items-center gap-2">
-                        <span className="font-semibold text-sm">{voice.label}</span>
-                        {isSelected && (
-                          <span className="rounded-full bg-white/25 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-white">
-                            Selected
-                          </span>
-                        )}
-                      </div>
-                      <div className={`text-xs mt-1 ${isSelected ? "text-white/90" : "text-white/60"}`}>
-                        {voice.description}
-                      </div>
-                    </div>
-
-                    {/* Preview Play Button */}
-                    <button
-                      type="button"
-                      onClick={(e) => handlePreviewVoice(e, voice)}
-                      title={isPreviewing ? "Stop audio preview" : "Listen to sample"}
-                      className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-full transition-all active:scale-90 ${
-                        isSelected
-                          ? "bg-white/25 text-white hover:bg-white/35"
-                          : "bg-white/10 text-white/80 hover:bg-white/20 hover:text-white"
-                      }`}
-                    >
-                      {isPreviewing ? (
-                        <span className="flex h-3 w-3 rounded-sm bg-white animate-pulse" />
-                      ) : (
-                        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" className="h-4 w-4 ml-0.5">
-                          <path d="M6.3 2.841A1.5 1.5 0 004 4.11V15.89a1.5 1.5 0 002.3 1.269l9.344-5.89a1.5 1.5 0 000-2.538L6.3 2.84z" />
-                        </svg>
-                      )}
-                    </button>
-                  </div>
-                );
-              })}
-            </div>
-
-            {/* Done button */}
-            <div className="pt-2">
-              <button
-                type="button"
-                onClick={() => setShowVoiceSelect(false)}
-                className="w-full rounded-2xl bg-white/10 py-3 text-xs font-medium text-white hover:bg-white/15 active:scale-98 transition-all"
-              >
-                Done
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
     </div>
   );
 }

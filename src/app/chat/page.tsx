@@ -1837,6 +1837,7 @@ export default function ChatPage() {
 
   // ── Standalone message speaker handlers ──
   const handleSpeakMessage = useCallback((msgId: string, text: string) => {
+    voicePlayer.unlockAudio();
     setSpeakingMessageId(msgId);
     voicePlayer.speakText(text);
   }, [voicePlayer]);
@@ -2400,6 +2401,7 @@ export default function ChatPage() {
               onDelete={handleDeleteMessage}
               onSpeak={(text) => handleSpeakMessage(msg.id, text)}
               isSpeaking={speakingMessageId === msg.id && voicePlayer.isPlaying}
+              isLoadingVoice={speakingMessageId === msg.id && voicePlayer.isSynthesizing && !voicePlayer.isPlaying}
               onStopSpeak={handleStopSpeak}
             />
           );

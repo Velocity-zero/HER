@@ -86,7 +86,7 @@ export class LLMRouter {
   /**
    * Returns primary and secondary fallback providers based on PRIMARY_PROVIDER env var
    */
-  public resolveProviderChain(): { primary: ChatProvider; fallback: ChatProvider } {
+  public resolveProviderChain(options?: ProviderOptions): { primary: ChatProvider; fallback: ChatProvider } {
     const rawPrimary = (process.env.PRIMARY_PROVIDER || "").toLowerCase().trim();
     const hasNvidiaKey = Boolean(
       (process.env.NVIDIA_API_KEY || process.env.NVIDIA_CHAT_API_KEY) &&
@@ -102,7 +102,10 @@ export class LLMRouter {
     );
 
     let primaryName = rawPrimary;
-    if (!primaryName) {
+    // Live phone calls prioritize ultra-low-TTFT Groq (qwen3.8-27b ~250ms TTFT) when available
+    if (options?.preferFastProvider && hasGroqKey && this.providers.has("groq")) {
+      primaryName = "groq";
+    } else if (!primaryName) {
       if (hasNvidiaKey && !hasOpenCodeKey) {
         primaryName = "nvidia";
       } else if (hasGroqKey && !hasOpenCodeKey && !hasNvidiaKey) {
@@ -155,7 +158,7 @@ export class LLMRouter {
   }
 
   public async generate(messages: ModelMessage[], options: ProviderOptions = {}): Promise<string> {
-    const { primary, fallback } = this.resolveProviderChain();
+    const { primary, fallback } = this.resolveProviderChain(options);
     const startTime = Date.now();
 
     const promptChars = messages.reduce((acc, m) => acc + (m.content?.length || 0), 0);
@@ -216,7 +219,7 @@ export class LLMRouter {
   }
 
   public async *stream(messages: ModelMessage[], options: ProviderOptions = {}): AsyncGenerator<string> {
-    const { primary, fallback } = this.resolveProviderChain();
+    const { primary, fallback } = this.resolveProviderChain(options);
     const startTime = Date.now();
 
     const promptChars = messages.reduce((acc, m) => acc + (m.content?.length || 0), 0);

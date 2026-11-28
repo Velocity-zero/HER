@@ -249,7 +249,7 @@ test.describe("Satyabhama (HER) End-to-End Application Suite", () => {
     await expect(userRow.getByText("message deleted")).toBeVisible();
   });
 
-  test("6. Phone call modal opens, connects, mutes, switches voice, and stops mic tracks on hangup", async ({ page }) => {
+  test("6. Phone call modal opens, connects with single Satya voice, mutes, toggles captions, and stops mic tracks on hangup", async ({ page }) => {
     await setupChatMocks(page);
     await gotoChatReady(page);
 
@@ -262,16 +262,13 @@ test.describe("Satyabhama (HER) End-to-End Application Suite", () => {
     await expect(hangupBtn).toBeVisible();
     await expect(page.getByText("00:00").or(page.getByText("00:01"))).toBeVisible({ timeout: 3000 });
 
+    // Single signature voice: no multi-voice switcher clutter in call UI
+    await expect(page.getByRole("button", { name: /^voice$/i })).toHaveCount(0);
+
     // Mute toggles UI and stops listening cleanly
     const muteBtn = page.getByRole("button", { name: /^mute$/i });
     await muteBtn.click();
     await expect(page.getByRole("button", { name: /^unmute$/i })).toBeVisible();
-
-    // Voice selector opens with Satya's Voice and lets user pick Jenny
-    await page.getByRole("button", { name: /^voice$/i }).click();
-    await expect(page.getByText("Satya's Voice")).toBeVisible();
-    await expect(page.getByText("Jenny (Neural)")).toBeVisible();
-    await page.getByText("Jenny (Neural)").click();
 
     // Toggle captions off & on
     const ccBtn = page.getByRole("button", { name: /captions/i });
@@ -660,5 +657,58 @@ test.describe("Satyabhama (HER) End-to-End Application Suite", () => {
     // End call cleanly
     await page.getByTitle("End phone call (Esc)").click();
     await expect(page.getByTitle("End phone call (Esc)")).toBeHidden();
+  });
+
+  test("16. Listen button shows immediate loading state, fires one single-voice TTS request, and stops cleanly without restarting", async ({ page }) => {
+    await setupChatMocks(page);
+
+    await page.route(/\/api\/chat(\?|$)/, async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "text/plain; charset=utf-8",
+        body: "Rainy evenings are the best. Just grab a warm drink and slow down.",
+      });
+    });
+
+    const ttsRequests: Array<{ text?: string; voice?: string }> = [];
+    await page.route(/\/api\/tts(\?|$)/, async (route) => {
+      ttsRequests.push(route.request().postDataJSON() as { text?: string; voice?: string });
+      // Hold slightly so we can assert immediate loading state before audio returns
+      await new Promise((r) => setTimeout(r, 450));
+      await route.fulfill({
+        status: 200,
+        contentType: "audio/mpeg",
+        headers: {
+          "X-TTS-Engine": "edge-neural-v2",
+          "X-TTS-Voice": "en-US-AvaMultilingualNeural",
+          "X-TTS-Emotion": "warm",
+        },
+        body: Buffer.alloc(0),
+      });
+    });
+
+    await gotoChatReady(page);
+    const composer = page.getByPlaceholder("talk to me…");
+    await composer.fill("tell me about rainy evenings");
+    await composer.press("Enter");
+
+    const assistantRow = page.locator('[id^="msg-"]').filter({ hasText: "Rainy evenings are the best." });
+    await expect(assistantRow).toBeVisible();
+
+    // Click Listen -> immediate loading… feedback, single TTS request with Satya's voice
+    const listenBtn = assistantRow.getByRole("button", { name: "Listen to this message" }).last();
+    await listenBtn.click();
+    const loadingBtn = assistantRow.getByRole("button", { name: "Loading voice, click to cancel" });
+    await expect(loadingBtn).toBeVisible();
+
+    // Cancel while loading -> immediately reverts to "listen" and never restarts
+    await loadingBtn.click();
+    await expect(listenBtn).toBeVisible();
+
+    // Wait briefly to guarantee no stale request or restart fires
+    await page.waitForTimeout(700);
+    expect(ttsRequests.length).toBe(1);
+    expect(ttsRequests[0]?.voice).toBe("en-US-AvaMultilingualNeural");
+    await expect(listenBtn).toBeVisible();
   });
 });

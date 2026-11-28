@@ -17,7 +17,7 @@ export interface VoiceEmotion {
 export interface UseSpeechRecognitionOptions {
   onFinalTranscript?: (text: string, emotion?: VoiceEmotion) => void;
   onSpeechStart?: () => void;
-  silenceTimeoutMs?: number; // default: 680ms
+  silenceTimeoutMs?: number; // default: 520ms
   lang?: string;
   /** Whether HER is currently speaking or streaming audio (mutes STT to prevent feedback) */
   isPlaybackActive?: boolean;
@@ -99,7 +99,7 @@ function downsampleTo16k(samples: Float32Array, inputSampleRate: number): Float3
 export function useSpeechRecognition({
   onFinalTranscript,
   onSpeechStart,
-  silenceTimeoutMs = 680,
+  silenceTimeoutMs = 520,
   isPlaybackActive = false,
 }: UseSpeechRecognitionOptions = {}) {
   const [isListening, setIsListening] = useState(false);
@@ -153,10 +153,10 @@ export function useSpeechRecognition({
       setIsUserSpeaking(false);
       utteranceSlicesRef.current = [];
     } else {
-      // 250ms grace window so speaker reverb/decay doesn't trip user speech detection
+      // 180ms grace window so speaker reverb/decay doesn't trip user speech detection
       const timer = setTimeout(() => {
         isGracePeriodRef.current = false;
-      }, 250);
+      }, 180);
       return () => clearTimeout(timer);
     }
   }, [isPlaybackActive]);

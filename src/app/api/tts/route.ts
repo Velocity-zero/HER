@@ -1,9 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
 import { spawn } from "node:child_process";
 import {
+  SATYA_VOICE,
   processSpeechText,
   inferConversationalProsody,
-  formatForExpressiveTTS,
 } from "@/lib/voice-styles";
 import { synthesizeEdgeTTSDirect } from "@/lib/edge-tts-direct";
 import { validateApiRequest, checkBodySize } from "@/lib/api-auth";
@@ -20,10 +20,10 @@ interface CachedAudio {
 }
 
 /**
- * Cache for synthesized audio buffers to avoid duplicate requests for identical sentences.
+ * In-memory LRU cache for synthesized audio buffers.
  */
 const audioCache = new Map<string, CachedAudio>();
-const MAX_CACHE_ENTRIES = 200;
+const MAX_CACHE_ENTRIES = 250;
 
 function getCacheKey(
   voice: string,
@@ -99,42 +99,21 @@ export function cleanTextForSpeech(input: string): string {
     .trim();
 }
 
-/** Supported Edge Neural voices */
+/**
+ * Satya's single consistent signature female voice across every surface.
+ * Legacy voice IDs map cleanly to SATYA_VOICE so Satya never changes voice mid-conversation.
+ */
+export const DEFAULT_VOICE = SATYA_VOICE;
+export const FALLBACK_VOICE = SATYA_VOICE;
 export const ALLOWED_VOICES: Record<string, string> = {
-  ava: "en-US-AvaMultilingualNeural",
-  jenny: "en-US-JennyNeural",
-  emma: "en-US-EmmaMultilingualNeural",
-  aria: "en-US-AriaNeural",
-  sonia: "en-GB-SoniaNeural",
-  brian: "en-US-BrianMultilingualNeural",
-  andrew: "en-US-AndrewMultilingualNeural",
-  "en-US-AvaMultilingualNeural": "en-US-AvaMultilingualNeural",
-  "en-US-JennyNeural": "en-US-JennyNeural",
-  "en-US-EmmaMultilingualNeural": "en-US-EmmaMultilingualNeural",
-  "en-US-EmmaNeural": "en-US-EmmaMultilingualNeural",
-  "en-US-AriaNeural": "en-US-AriaNeural",
-  "en-GB-SoniaNeural": "en-GB-SoniaNeural",
-  "en-US-BrianMultilingualNeural": "en-US-BrianMultilingualNeural",
-  "en-US-AndrewMultilingualNeural": "en-US-AndrewMultilingualNeural",
+  satya: SATYA_VOICE,
+  ava: SATYA_VOICE,
+  [SATYA_VOICE]: SATYA_VOICE,
 };
 
-/** Maps Edge Neural voice IDs to expressive Gemini 3.8 TTS voices */
-const GEMINI_VOICE_MAP: Record<string, string> = {
-  "en-US-AvaMultilingualNeural": "Aoede",
-  "en-US-JennyNeural": "Zephyr",
-  "en-US-EmmaMultilingualNeural": "Leda",
-  "en-US-AriaNeural": "Kore",
-  "en-GB-SoniaNeural": "Vindemiatrix",
-  "en-US-BrianMultilingualNeural": "Puck",
-  "en-US-AndrewMultilingualNeural": "Orus",
-};
-
-export const DEFAULT_VOICE = "en-US-AvaMultilingualNeural";
-export const FALLBACK_VOICE = "en-US-JennyNeural";
-
-// Concurrency queue to prevent saturating upstream TTS sockets
+// High concurrency so parallel sentence prefetch during calls never queues
 let activeTTSProcesses = 0;
-const MAX_CONCURRENT_TTS = 3;
+const MAX_CONCURRENT_TTS = 6;
 const ttsWaitQueue: (() => void)[] = [];
 
 function acquireTTSSlot(): Promise<void> {
@@ -157,97 +136,9 @@ function releaseTTSSlot(): void {
 }
 
 /**
- * Tier 1: Gemini 3.8 Flash-Lite TTS via Interactions API (`v1beta`).
- * Uses structured `speech_metadata` acting directions + natural vocal cues
- * (`<laugh>`, `<sigh>`, `<short pause>`) for human-like emotional warmth.
- */
-async function synthesizeGeminiTTS(
-  cleanText: string,
-  edgeVoice: string,
-  actingStyle: string
-): Promise<{ buffer: Uint8Array; contentType: string } | null> {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey || apiKey.startsWith("your_")) return null;
-
-  const model = process.env.GEMINI_TTS_MODEL || "gemini-3.8-flash-lite-tts";
-  const geminiVoice = GEMINI_VOICE_MAP[edgeVoice] || "Aoede";
-  const expressiveText = formatForExpressiveTTS(cleanText);
-
-  try {
-    const res = await fetch("https://generativelanguage.googleapis.com/v1beta/interactions", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-goog-api-key": apiKey,
-        "Api-Revision": "2026-05-20",
-      },
-      body: JSON.stringify({
-        model,
-        store: false,
-        input: [
-          {
-            type: "user_input",
-            content: [
-              {
-                type: "text",
-                text: expressiveText,
-                annotations: [
-                  {
-                    type: "speech_metadata",
-                    style: actingStyle,
-                  },
-                ],
-              },
-            ],
-          },
-        ],
-        response_format: { type: "audio" },
-        generation_config: {
-          speech_config: [{ voice: geminiVoice }],
-        },
-      }),
-      signal: AbortSignal.timeout(8500),
-    });
-
-    if (!res.ok) {
-      const errSnippet = await res.text().catch(() => "");
-      console.warn(`[TTS Gemini] HTTP ${res.status}:`, errSnippet.slice(0, 200));
-      return null;
-    }
-
-    const data = (await res.json()) as {
-      steps?: Array<{
-        type?: string;
-        content?: Array<{ type?: string; data?: string; mime_type?: string }>;
-      }>;
-    };
-
-    const audioBlocks: Array<{ data: string; mime_type?: string }> = [];
-    for (const step of data.steps ?? []) {
-      if (step.type !== "model_output") continue;
-      for (const part of step.content ?? []) {
-        if (part.type === "audio" && typeof part.data === "string" && part.data.length > 0) {
-          audioBlocks.push({ data: part.data, mime_type: part.mime_type });
-        }
-      }
-    }
-
-    const lastAudio = audioBlocks[audioBlocks.length - 1];
-    if (!lastAudio) return null;
-
-    const raw = Buffer.from(lastAudio.data, "base64");
-    if (raw.byteLength === 0) return null;
-
-    const mime = (lastAudio.mime_type || "audio/wav").split(";")[0].trim() || "audio/wav";
-    return { buffer: new Uint8Array(raw), contentType: mime };
-  } catch (err) {
-    console.warn("[TTS Gemini] Falling back to Edge Neural v2:", err instanceof Error ? err.message : err);
-    return null;
-  }
-}
-
-/**
- * Tier 2: Direct Node.js Microsoft Edge Neural TTS v2 (works reliably on Vercel serverless).
+ * Primary fast engine: Direct Node.js Microsoft Edge Neural HD v2 (Ava Multilingual Neural).
+ * Consistent single female voice, ~250–750ms synthesis, unlimited free usage (no daily cap),
+ * and fully Vercel serverless compatible.
  */
 async function runDirectEdgeTTS(
   text: string,
@@ -258,7 +149,7 @@ async function runDirectEdgeTTS(
 ): Promise<Uint8Array | null> {
   await acquireTTSSlot();
   try {
-    return await synthesizeEdgeTTSDirect(text, voice, rate, pitch, volume, 10000);
+    return await synthesizeEdgeTTSDirect(text, voice, rate, pitch, volume, 8000);
   } catch (err) {
     console.warn("[TTS EdgeDirect] Synthesis error:", err);
     return null;
@@ -268,7 +159,7 @@ async function runDirectEdgeTTS(
 }
 
 /**
- * Tier 3 (local dev only): Python edge_tts fallback.
+ * Local dev fallback only: Python edge_tts subprocess.
  */
 async function runPythonEdgeTTS(
   text: string,
@@ -292,21 +183,16 @@ async function runPythonEdgeTTS(
       ];
       const proc = spawn("python", args, { stdio: ["ignore", "pipe", "pipe"] });
       const chunks: Buffer[] = [];
-      let errOutput = "";
 
       const timer = setTimeout(() => {
         try {
           proc.kill();
         } catch {}
         resolve(null);
-      }, 15000);
+      }, 12000);
 
       proc.stdout.on("data", (chunk: Buffer) => {
         chunks.push(chunk);
-      });
-
-      proc.stderr.on("data", (chunk: Buffer) => {
-        errOutput += chunk.toString();
       });
 
       proc.on("error", () => {
@@ -317,7 +203,6 @@ async function runPythonEdgeTTS(
       proc.on("close", (code) => {
         clearTimeout(timer);
         if (code !== 0) {
-          if (errOutput) console.warn("[TTS Python] Exited with code", code, errOutput.slice(0, 160));
           resolve(null);
           return;
         }
@@ -333,7 +218,7 @@ async function runPythonEdgeTTS(
 /**
  * POST /api/tts
  * Body: { text: string, voice?: string, rate?: string, pitch?: string, mode?: string }
- * Returns expressive audio/wav (Gemini 3.8 TTS) or audio/mpeg (Edge Neural v2) binary stream.
+ * Returns audio/mpeg binary stream using Satya's single consistent warm female voice.
  */
 export async function POST(req: NextRequest) {
   try {
@@ -345,7 +230,6 @@ export async function POST(req: NextRequest) {
 
     const body = await req.json().catch(() => ({}));
     const rawText = body.text;
-    const requestedVoice = body.voice || DEFAULT_VOICE;
     const mode = typeof body.mode === "string" ? body.mode : "";
     const baseRate = body.rate || "+0%";
     const basePitch = body.pitch || "+0Hz";
@@ -367,7 +251,7 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // 2. Infer conversational emotion & natural prosody so clean prose is never monotone
+    // 2. Infer conversational emotion & subtle human prosody
     const inferred = inferConversationalProsody(clean, mode || undefined);
     const hasExplicitCallerProsody = baseRate !== "+0%" || basePitch !== "+0Hz";
     const useInferred = !processed.detectedStyle && !hasExplicitCallerProsody;
@@ -376,13 +260,11 @@ export async function POST(req: NextRequest) {
     const pitch = useInferred ? inferred.pitch : processed.pitch;
     const volume = useInferred ? inferred.volume : processed.volume;
     const emotion = processed.detectedStyle || inferred.emotion;
-    const actingStyle = processed.detectedStyle
-      ? `Speak in a natural, human ${processed.detectedStyle} tone with genuine conversational warmth.`
-      : inferred.actingStyle;
 
-    // Limit chunk length to prevent abuse (sentences shouldn't exceed 1200 chars)
+    // Limit chunk length to prevent abuse
     const textToSynthesize = clean.slice(0, 1200);
-    const voice = ALLOWED_VOICES[requestedVoice] || DEFAULT_VOICE;
+    // Always enforce Satya's single consistent warm female voice
+    const voice = DEFAULT_VOICE;
     const cacheKey = getCacheKey(voice, mode || "default", rate, pitch, volume, textToSynthesize);
 
     // 3. Check memory cache
@@ -392,51 +274,32 @@ export async function POST(req: NextRequest) {
         status: 200,
         headers: {
           "Content-Type": cached.contentType,
+          "Content-Length": String(cached.buffer.byteLength),
           "Cache-Control": "public, max-age=86400, stale-while-revalidate=604800",
           "X-Audio-Cache": "HIT",
           "X-TTS-Engine": cached.engine,
+          "X-TTS-Voice": voice,
           "X-TTS-Emotion": cached.emotion,
         },
       });
     }
 
-    // 4. Tier 1: Gemini 3.8 Flash-Lite Expressive TTS (when GEMINI_API_KEY is configured)
-    const geminiAudio = await synthesizeGeminiTTS(textToSynthesize, voice, actingStyle);
-    if (geminiAudio && geminiAudio.buffer.byteLength > 0) {
-      addToCache(cacheKey, {
-        buffer: geminiAudio.buffer,
-        contentType: geminiAudio.contentType,
-        engine: "gemini-3.8-tts",
-        emotion,
-      });
-      return new Response(geminiAudio.buffer as unknown as BodyInit, {
-        status: 200,
-        headers: {
-          "Content-Type": geminiAudio.contentType,
-          "Cache-Control": "public, max-age=86400, stale-while-revalidate=604800",
-          "X-Audio-Cache": "MISS",
-          "X-TTS-Engine": "gemini-3.8-tts",
-          "X-TTS-Emotion": emotion,
-        },
-      });
-    }
-
-    // 5. Tier 2: Direct Node.js Microsoft Edge Neural TTS v2 (with prosody + fallback voice)
-    let edgeBuffer = await runDirectEdgeTTS(textToSynthesize, voice, rate, pitch, volume);
+    // 4. Direct Edge Neural HD v2 (zero daily cap, single voice, fast fresh WS)
+    let audioBuffer = await runDirectEdgeTTS(textToSynthesize, voice, rate, pitch, volume);
     let engineUsed = "edge-neural-v2";
 
-    if (!edgeBuffer && voice !== FALLBACK_VOICE) {
-      console.warn(`[TTS] Primary voice (${voice}) failed, trying fallback (${FALLBACK_VOICE})`);
-      edgeBuffer = await runDirectEdgeTTS(textToSynthesize, FALLBACK_VOICE, rate, pitch, volume);
+    // Retry once immediately on transient network glitch with same voice
+    if (!audioBuffer) {
+      audioBuffer = await runDirectEdgeTTS(textToSynthesize, voice, rate, pitch, volume);
     }
 
-    // 6. Tier 3: Local Python edge_tts fallback (dev only)
-    if (!edgeBuffer) {
-      edgeBuffer = await runPythonEdgeTTS(textToSynthesize, voice, rate, pitch, volume);
-      if (edgeBuffer) engineUsed = "edge-python";
+    // Local dev fallback only
+    if (!audioBuffer) {
+      audioBuffer = await runPythonEdgeTTS(textToSynthesize, voice, rate, pitch, volume);
+      if (audioBuffer) engineUsed = "edge-python";
     }
 
-    if (!edgeBuffer || edgeBuffer.byteLength === 0) {
+    if (!audioBuffer || audioBuffer.byteLength === 0) {
       return NextResponse.json(
         { error: "Failed to synthesize speech" },
         { status: 502 }
@@ -444,19 +307,21 @@ export async function POST(req: NextRequest) {
     }
 
     addToCache(cacheKey, {
-      buffer: edgeBuffer,
+      buffer: audioBuffer,
       contentType: "audio/mpeg",
       engine: engineUsed,
       emotion,
     });
 
-    return new Response(edgeBuffer as unknown as BodyInit, {
+    return new Response(audioBuffer as unknown as BodyInit, {
       status: 200,
       headers: {
         "Content-Type": "audio/mpeg",
+        "Content-Length": String(audioBuffer.byteLength),
         "Cache-Control": "public, max-age=86400, stale-while-revalidate=604800",
         "X-Audio-Cache": "MISS",
         "X-TTS-Engine": engineUsed,
+        "X-TTS-Voice": voice,
         "X-TTS-Emotion": emotion,
       },
     });

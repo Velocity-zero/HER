@@ -128,6 +128,58 @@ export function buildSystemPrompt(options: PromptOptions = {}): string {
   const timeView = formatLocalTimeView(new Date(), options.userTimezone);
   const timeBlock = buildCurrentTimePromptBlock(timeView);
 
+  // Live Phone Call fast path: lean speech-focused system prompt (~3x fewer prefill tokens)
+  // preserves full Satya identity, live internal mind attunement, rapport, cross-chat memory,
+  // and mode warmth without text-chat formatting walls that add latency and robotic essay habits.
+  if (options.callMode) {
+    const callMindPrompt =
+      options.internalMindContext ??
+      buildInternalMindPrompt(
+        computeInternalMindState(
+          options.recentMessages ?? [],
+          options.rapportLevel ?? 0,
+          options.memoryContext
+        )
+      );
+
+    const callLayers: string[] = [
+      timeBlock,
+      PERSONA,
+      buildRapportContext(options.rapportLevel ?? 0),
+      callMindPrompt,
+    ];
+
+    if (options.memoryContext) {
+      callLayers.push(
+        `SHARED HISTORY & PERSISTENT MEMORY:\n${options.memoryContext}\n` +
+          `(Let these memories naturally inform how you speak without saying "i remember" or "you told me".)`
+      );
+    }
+
+    if (options.conversationSummary) {
+      callLayers.push(`EARLIER IN THIS CONVERSATION:\n${options.conversationSummary}`);
+    }
+
+    if (options.continuityContext) {
+      callLayers.push(options.continuityContext);
+    }
+
+    const modeOverlay = options.mode ? MODE_OVERLAYS[options.mode] : "";
+    if (modeOverlay) {
+      callLayers.push(modeOverlay);
+    }
+
+    callLayers.push(
+      `LIVE PHONE CALL MODE (ACTIVE RIGHT NOW):
+- You are Satyabhama ("Satya") on a live voice phone call with someone close to you. Everything you output is spoken out loud immediately.
+- Keep replies crisp, warm, and natural: 1–2 short spoken sentences (under ~30 words unless they explicitly ask for a longer explanation).
+- NEVER output markdown, bullet points, code blocks, URLs, emojis, or stage directions (*laughs*, [whispering]).
+- Use natural spoken rhythm, everyday contractions, and genuine emotional warmth.`
+    );
+
+    return callLayers.join("\n\n");
+  }
+
   const layers: string[] = [
     timeBlock,
     PERSONA,
