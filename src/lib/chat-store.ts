@@ -82,16 +82,20 @@ let _saveTimer: ReturnType<typeof setTimeout> | null = null;
 const SAVE_DEBOUNCE_MS = 300;
 
 /**
- * Strip base64 data URLs from messages before persisting to localStorage.
- * Keeps Supabase image_url references (http/https) intact.
- * Prevents localStorage quota overflow from embedded images.
+ * Strip base64 data URLs (images and voice note audio) before persisting to localStorage.
+ * Keeps Supabase Storage references (http/https) intact.
+ * Prevents localStorage quota overflow from embedded media blobs.
  */
-function stripBase64Images(messages: Message[]): Message[] {
+export function stripBase64Media(messages: Message[]): Message[] {
   return messages.map((m) => {
-    if (m.image && m.image.startsWith("data:")) {
-      return { ...m, image: undefined };
-    }
-    return m;
+    const stripImage = Boolean(m.image && m.image.startsWith("data:"));
+    const stripAudio = Boolean(m.audioUrl && m.audioUrl.startsWith("data:"));
+    if (!stripImage && !stripAudio) return m;
+    return {
+      ...m,
+      ...(stripImage ? { image: undefined } : {}),
+      ...(stripAudio ? { audioUrl: undefined } : {}),
+    };
   });
 }
 
@@ -100,7 +104,7 @@ function stripBase64Images(messages: Message[]): Message[] {
  * Wraps messages in a ChatSession envelope so the shape
  * is always consistent and swappable to a DB later.
  *
- * - Strips base64 images to avoid exceeding ~5 MB localStorage quota.
+ * - Strips base64 images & audio to avoid exceeding ~5 MB localStorage quota.
  * - Debounces saves (300ms) during rapid streaming updates.
  */
 export function saveMessages(messages: Message[], immediate = false): void {
@@ -117,7 +121,7 @@ export function saveMessages(messages: Message[], immediate = false): void {
 
       const session: ChatSession & { _v: number } = {
         id: _cachedSessionId,
-        messages: stripBase64Images(messages),
+        messages: stripBase64Media(messages),
         createdAt: _cachedCreatedAt ?? Date.now(),
         updatedAt: Date.now(),
         _v: STORAGE_VERSION,
@@ -125,12 +129,12 @@ export function saveMessages(messages: Message[], immediate = false): void {
 
       localStorage.setItem(STORAGE_KEY, JSON.stringify(session));
     } catch (error) {
-      // QuotaExceededError — try saving without images as last resort
+      // QuotaExceededError — try saving without media URLs as last resort
       if (error instanceof DOMException && error.name === "QuotaExceededError") {
         console.warn("[HER store] Quota exceeded — saving text-only messages.");
         try {
-          // eslint-disable-next-line @typescript-eslint/no-unused-vars -- intentionally discarding the image field
-          const textOnly = messages.map(({ image: _image, ...rest }) => rest);
+          // eslint-disable-next-line @typescript-eslint/no-unused-vars -- intentionally discarding media fields
+          const textOnly = messages.map(({ image: _image, audioUrl: _audioUrl, ...rest }) => rest);
           const session: ChatSession & { _v: number } = {
             id: _cachedSessionId ?? generateId(),
             messages: textOnly as Message[],

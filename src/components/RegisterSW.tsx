@@ -1,13 +1,14 @@
 "use client";
 
 import { useEffect } from "react";
+import { runWhenIdleForReload } from "@/lib/sw-reload-guard";
 
 /**
  * RegisterSW — Registers the service worker for PWA installability.
  *
- * Also actively checks for updates on mount and forces a one-time
- * reload when a fresh SW takes control. This rescues users stuck on
- * a stale cached shell after a broken deploy.
+ * Also actively checks for updates on mount and reloads once when a fresh
+ * SW takes control — deferring the reload if the user is currently on a
+ * live call, recording a voice note, or mid-stream.
  */
 export default function RegisterSW() {
   useEffect(() => {
@@ -35,16 +36,21 @@ export default function RegisterSW() {
         // Registration failed — non-critical, ignore silently
       });
 
-    // When a new SW takes control, reload once so the page picks up fresh assets.
+    // When a new SW takes control, reload once — waiting until any active
+    // call, voice recording, or reply stream completes so nothing is cut off.
     let reloaded = false;
+    let cancelDeferred: (() => void) | null = null;
     const onControllerChange = () => {
       if (reloaded) return;
       reloaded = true;
-      window.location.reload();
+      cancelDeferred = runWhenIdleForReload(() => {
+        window.location.reload();
+      });
     };
     navigator.serviceWorker.addEventListener("controllerchange", onControllerChange);
 
     return () => {
+      cancelDeferred?.();
       navigator.serviceWorker.removeEventListener("controllerchange", onControllerChange);
     };
   }, []);

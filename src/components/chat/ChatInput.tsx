@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState, useCallback, KeyboardEvent, ChangeEvent } from "react";
 import type { ReplyRef } from "@/lib/types";
 import { isTouchDevice } from "@/lib/utils";
+import { setAppBusyForReload } from "@/lib/sw-reload-guard";
 
 /**
  * ChatInput — Premium warm conversational composer.
@@ -102,6 +103,12 @@ export default function ChatInput({
     const timer = setTimeout(() => setImageError(null), 3000);
     return () => clearTimeout(timer);
   }, [imageError]);
+
+  // Defer Service Worker auto-reloads while recording or transcribing a voice note
+  useEffect(() => {
+    setAppBusyForReload("voice-recording", isRecording || isTranscribingVoiceNote);
+    return () => setAppBusyForReload("voice-recording", false);
+  }, [isRecording, isTranscribingVoiceNote]);
 
   // Clean up recording on unmount
   useEffect(() => {

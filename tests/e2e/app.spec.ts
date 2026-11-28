@@ -476,4 +476,48 @@ test.describe("Satyabhama (HER) End-to-End Application Suite", () => {
     await expect(stopBtn).toBeHidden();
     await expect(page.getByRole("button", { name: "Send message" })).toBeVisible();
   });
+
+  test("12. Image Studio is non-blocking so users can keep chatting while an image generates", async ({ page }) => {
+    await setupChatMocks(page);
+
+    // Delay /api/imagine so we can verify chat stays responsive while Studio generates
+    await page.route(/\/api\/imagine(\?|$)/, async (route) => {
+      await new Promise((r) => setTimeout(r, 1400));
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          image: TINY_PNG_DATA_URL,
+          revisedPrompt: "Warm golden hour window light",
+        }),
+      });
+    });
+
+    await page.route(/\/api\/chat(\?|$)/, async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "text/plain; charset=utf-8",
+        body: "still talking to you while that renders!",
+      });
+    });
+
+    await gotoChatReady(page);
+    await page.getByRole("button", { name: "Open image studio" }).click();
+    // P2: Streamlined Fine-tune disclosure replaces technical "Advanced" label
+    await expect(page.getByRole("button", { name: /fine-tune/i })).toBeVisible();
+
+    const promptInput = page.locator("textarea").first();
+    await promptInput.fill("golden hour window light");
+    await page.getByRole("button", { name: "create with satya" }).click();
+
+    // Generating placeholder is visible AND chat composer is immediately usable
+    await expect(page.getByRole("status", { name: "Generating image" })).toBeVisible();
+    const composer = page.getByPlaceholder("talk to me…");
+    await composer.fill("hey are you still here?");
+    await composer.press("Enter");
+
+    await expect(page.getByText("still talking to you while that renders!")).toBeVisible();
+    // Studio image finishes and lands in the conversation cleanly
+    await expect(page.getByAltText("Generated image")).toBeVisible({ timeout: 5000 });
+  });
 });

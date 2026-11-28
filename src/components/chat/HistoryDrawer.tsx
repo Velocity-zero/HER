@@ -4,7 +4,6 @@ import { useState, useCallback, useRef, useEffect } from "react";
 import Link from "next/link";
 import type { ConversationSummary } from "@/lib/supabase-persistence";
 import { useAuth } from "@/components/AuthProvider";
-import AuthModal from "@/components/AuthModal";
 import NotificationSettings from "@/components/chat/NotificationSettings";
 
 /**
@@ -33,6 +32,8 @@ interface HistoryDrawerProps {
   loading: boolean;
   /** Conversation IDs with unread messages (e.g. notifications arrived while away). */
   unreadIds?: Set<string>;
+  /** Opens the page-level sign-in modal (avoids duplicate modal mounts). */
+  onSignInClick?: () => void;
   /** Required to enable notification settings (push subscribe API). */
   accessToken?: string | null;
 }
@@ -105,6 +106,7 @@ export default function HistoryDrawer({
   isAuthenticated,
   loading,
   unreadIds,
+  onSignInClick,
   accessToken,
 }: HistoryDrawerProps) {
   // ── Local interaction state ──
@@ -113,8 +115,7 @@ export default function HistoryDrawer({
   const [renameValue, setRenameValue] = useState("");
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
-  // Modals owned by the drawer (relocated from ChatHeader)
-  const [authOpen, setAuthOpen] = useState(false);
+  // Notification settings panel owned by the drawer
   const [notifyOpen, setNotifyOpen] = useState(false);
   const { user, signOut } = useAuth();
   const userLabel = user?.email ? user.email.split("@")[0].slice(0, 18) : null;
@@ -488,9 +489,12 @@ export default function HistoryDrawer({
             </div>
           ) : (
             <button
-              onClick={() => setAuthOpen(true)}
+              onClick={() => {
+                onClose();
+                onSignInClick?.();
+              }}
               aria-label="Sign in"
-              className="flex w-full items-center justify-center gap-2 rounded-xl border border-her-border/25 bg-her-surface/20 px-3.5 py-2.5 text-[11px] tracking-[0.06em] text-her-text-muted/55 transition-all duration-300 hover:border-her-accent/25 hover:bg-her-accent/[0.04] hover:text-her-text-muted/75 active:scale-[0.98]"
+              className="flex w-full items-center justify-center gap-2 rounded-xl border border-her-border/25 bg-her-surface/20 px-3.5 py-2.5 text-[11px] tracking-[0.06em] text-her-text-muted/65 transition-all duration-300 hover:border-her-accent/25 hover:bg-her-accent/[0.04] hover:text-her-text active:scale-[0.98]"
             >
               <div className="animate-breathe h-[6px] w-[6px] rounded-full bg-her-accent/50" />
               sign in
@@ -619,9 +623,6 @@ export default function HistoryDrawer({
         {/* Subtle bottom border glow */}
         <div className="h-px bg-gradient-to-r from-transparent via-her-border/30 to-transparent" />
       </div>
-
-      {/* Auth modal — relocated from header */}
-      <AuthModal open={authOpen} onClose={() => setAuthOpen(false)} />
 
       {/* Notification settings panel — relocated from header */}
       <NotificationSettings

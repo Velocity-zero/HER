@@ -567,13 +567,13 @@ export default function ImageStudio({ onGenerate, disabled = false, onClose, las
           </div>
         </div>
 
-        {/* Advanced toggle */}
+        {/* Fine-tune toggle — keeps technical sliders tucked away unless wanted */}
         <button
           onClick={() => setAdvancedOpen(!advancedOpen)}
-          className="mb-2 flex items-center gap-1.5 text-[10px] tracking-[0.06em] uppercase text-her-text-muted/25 transition-colors duration-200 hover:text-her-text-muted/40"
+          className="mb-2 flex items-center gap-1.5 text-[10px] tracking-[0.06em] uppercase text-her-text-muted/45 transition-colors duration-200 hover:text-her-text-muted/75"
         >
           <ChevronIcon open={advancedOpen} />
-          Advanced
+          Fine-tune
         </button>
 
         {/* Advanced controls — capability-aware */}

@@ -49,6 +49,8 @@ import {
 import { computeRapportLevel, type RapportLevel } from "@/lib/rapport";
 import { detectUserTimezone } from "@/lib/notification-settings";
 import { uploadDataUrlToStorage, isDataUrl } from "@/lib/image-storage";
+import { uploadAudioDataUrlToStorage } from "@/lib/audio-storage";
+import { setAppBusyForReload } from "@/lib/sw-reload-guard";
 import { routeImageType, type ImageType } from "@/lib/image-router";
 import { markConversationSeen, getUnreadConversationIds } from "@/lib/conversation-seen";
 import { debug } from "@/lib/debug";
@@ -243,10 +245,15 @@ async function persistAssistantMessage(
 ): Promise<void> {
   if (!convoId) return;
 
-  // Upload to Storage if it's a base64 data URL — falls back to dataUrl on failure.
+  // Upload image/audio blobs to Supabase Storage if base64 data URLs —
+  // falls back to dataUrl on failure so offline/dev continues to work.
   let finalUrl = imageUrl;
   if (imageUrl && isDataUrl(imageUrl)) {
     finalUrl = await uploadDataUrlToStorage(userId, imageUrl);
+  }
+  let finalAudioUrl = audioUrl;
+  if (audioUrl && isDataUrl(audioUrl)) {
+    finalAudioUrl = await uploadAudioDataUrlToStorage(userId, audioUrl);
   }
 
   saveMessageToSupabase({
@@ -255,7 +262,7 @@ async function persistAssistantMessage(
     role: "assistant",
     content,
     imageUrl: finalUrl,
-    audioUrl,
+    audioUrl: finalAudioUrl,
     audioDuration,
     isVoiceNote,
     clientMessageId,
@@ -532,6 +539,12 @@ export default function ChatPage() {
   useEffect(() => {
     earbudOpenRef.current = earbudOpen;
   }, [earbudOpen]);
+
+  // Defer Service Worker auto-reloads while on a live call or mid-reply
+  useEffect(() => {
+    setAppBusyForReload("chat-activity", earbudOpen || isTyping || isStreaming);
+    return () => setAppBusyForReload("chat-activity", false);
+  }, [earbudOpen, isTyping, isStreaming]);
 
   // Controlled mute state — shared with voicePlayer.onPlaybackEnd so HER finishing
   // a sentence never silently unmutes a user who muted themselves.
@@ -946,6 +959,8 @@ export default function ChatPage() {
 
     setActiveConvoId(conversationId);
     setActiveConversationId(conversationId);
+    activeConvoLastMessageAtRef.current =
+      dbMessages.length > 0 ? dbMessages[dbMessages.length - 1].created_at : null;
     // Mark this conversation as seen so the unread dot disappears.
     markConversationSeen(conversationId);
     setLoadingConvo(false);
@@ -999,12 +1014,38 @@ export default function ChatPage() {
     [loadConversationMessages, loadingConvo, activeConvoId, voicePlayer]
   );
 
+  // Tracks the latest known `last_message_at` for the active conversation so the
+  // background poll can live-merge incoming push/cron messages without a page reload.
+  const activeConvoLastMessageAtRef = useRef<string | null>(null);
+
   // ── Refresh the conversation list (e.g. after a new message) ──
   const refreshConversations = useCallback(async () => {
     if (!isAuthenticated || !user?.id) return;
     const convos = await listUserConversations(user.id);
     setConversations(convos);
-  }, [isAuthenticated, user?.id]);
+
+    // If the currently open conversation received a newer message in the background
+    // (e.g. proactive notification or another tab), fetch and merge unseen messages live.
+    if (activeConvoId && !sendingRef.current && !loadingConvo) {
+      const activeSummary = convos.find((c) => c.id === activeConvoId);
+      const serverTs = activeSummary?.last_message_at ?? null;
+      if (serverTs && activeConvoLastMessageAtRef.current && serverTs > activeConvoLastMessageAtRef.current) {
+        activeConvoLastMessageAtRef.current = serverTs;
+        const latestDb = await getConversationMessages(activeConvoId).catch(() => []);
+        if (latestDb.length > 0 && getActiveConversationId() === activeConvoId) {
+          const latestUi = latestDb.map(dbMessageToUiMessage);
+          setMessages((prev) => {
+            const existingIds = new Set(prev.map((m) => m.id));
+            const incoming = latestUi.filter((m) => !existingIds.has(m.id));
+            return incoming.length > 0 ? [...prev, ...incoming] : prev;
+          });
+          markConversationSeen(activeConvoId);
+        }
+      } else if (serverTs && !activeConvoLastMessageAtRef.current) {
+        activeConvoLastMessageAtRef.current = serverTs;
+      }
+    }
+  }, [isAuthenticated, user?.id, activeConvoId, loadingConvo]);
 
   // ── Unread set: conversations with last_message_at newer than last seen ──
   // Recomputed when the list refreshes or the active conversation changes
@@ -1174,6 +1215,10 @@ export default function ChatPage() {
             if (userImageUrl && isDataUrl(userImageUrl)) {
               userImageUrl = await uploadDataUrlToStorage(userId, userImageUrl);
             }
+            let userAudioUrl: string | undefined = userMessage.audioUrl;
+            if (userAudioUrl && isDataUrl(userAudioUrl)) {
+              userAudioUrl = await uploadAudioDataUrlToStorage(userId, userAudioUrl);
+            }
 
             saveMessageToSupabase({
               conversationId: convoId,
@@ -1181,7 +1226,7 @@ export default function ChatPage() {
               role: "user",
               content: userMessage.content,
               imageUrl: userImageUrl,
-              audioUrl: userMessage.audioUrl,
+              audioUrl: userAudioUrl,
               audioDuration: userMessage.audioDuration,
               isVoiceNote: userMessage.isVoiceNote,
               voiceEmotion: userMessage.voiceEmotion,
@@ -1971,7 +2016,7 @@ export default function ChatPage() {
     return "something went wrong. try once more, or switch to Recommended for the most reliable results.";
   }
 
-  // ── Image Studio generation handler ──
+  // ── Image Studio generation handler (non-blocking — matches explicit chat image flow) ──
   const handleStudioGenerate = useCallback(async (request: {
     prompt: string;
     modelId: string;
@@ -1983,17 +2028,10 @@ export default function ChatPage() {
     seed?: number;
     image?: string;
   }) => {
-    if (sendingRef.current) return;
-    sendingRef.current = true;
     setError(null);
     setStudioError(null);
     setStudioOpen(false);
     setLastRevisedPrompt(null);
-
-    // Cancel any previous in-flight request
-    abortRef.current?.abort();
-    const controller = new AbortController();
-    abortRef.current = controller;
 
     // Add user message (shows what the user asked for)
     const userContent = request.mode === "edit"
@@ -2008,12 +2046,20 @@ export default function ChatPage() {
       ...(request.mode === "edit" && request.image ? { image: request.image } : {}),
     };
 
-    let updatedMessages: Message[] = [];
-    setMessages((prev) => {
-      updatedMessages = [...prev, userMessage];
-      return updatedMessages;
-    });
-    setIsTyping(true);
+    const herMessageId = generateId();
+    const herPlaceholder: Message = {
+      id: herMessageId,
+      role: "assistant",
+      content: pickRandom(LOCAL_IMAGE),
+      timestamp: Date.now(),
+      imageLoading: true,
+    };
+
+    // Snapshot synchronously from messagesRef so downstream title/DB logic never sees stale state
+    const updatedMessages: Message[] = [...messagesRef.current, userMessage, herPlaceholder];
+    messagesRef.current = updatedMessages;
+    setMessages(updatedMessages);
+    setForceScrollTrigger((n) => n + 1);
 
     // ── Persist user message to Supabase ──
     const userId = await getEffectiveUserId();
@@ -2026,7 +2072,6 @@ export default function ChatPage() {
         setActiveConversationId(convoId);
         const currentGreeting = messagesRef.current[0];
         if (currentGreeting?.id === "greeting" && currentGreeting.content) {
-          console.log("[HER Bootstrap] persisting greeting for new convo (image branch)", { convoId });
           saveConversationGreeting(convoId, currentGreeting.content);
         }
       }
@@ -2035,95 +2080,97 @@ export default function ChatPage() {
     }
 
     if (convoId) {
+      let persistedSourceImg = request.mode === "edit" ? request.image : undefined;
+      if (persistedSourceImg && isDataUrl(persistedSourceImg)) {
+        persistedSourceImg = await uploadDataUrlToStorage(userId, persistedSourceImg);
+      }
       saveMessageToSupabase({
         conversationId: convoId,
         userId,
         role: "user",
         content: userMessage.content,
-        imageUrl: request.mode === "edit" ? request.image : undefined,
+        imageUrl: persistedSourceImg,
         clientMessageId: userMessage.id,
       }).catch(() => {});
     }
 
-    const herMessageId = generateId();
+    // Run Studio generation in the background via explicitImageAbortRef so the
+    // user can keep chatting with Satya while she creates/edits the image.
+    explicitImageAbortRef.current?.abort();
+    const imgController = new AbortController();
+    explicitImageAbortRef.current = imgController;
+    const startingConvoId = convoId;
+    const stillOnSameConversation = () => getActiveConversationId() === startingConvoId;
 
-    try {
-      setIsTyping(false);
-      setIsStreaming(true);
+    (async () => {
+      try {
+        await humanDelay();
+        if (imgController.signal.aborted) return;
 
-      const herPlaceholder: Message = {
-        id: herMessageId,
-        role: "assistant",
-        content: pickRandom(LOCAL_IMAGE),
-        timestamp: Date.now(),
-        imageLoading: true,
-      };
-      setMessages((prev) => [...prev, herPlaceholder]);
-      setForceScrollTrigger((n) => n + 1);
+        const res = await authFetch("/api/imagine", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            prompt: request.prompt,
+            modelId: request.modelId,
+            mode: request.mode,
+            aspect_ratio: request.aspect_ratio,
+            steps: request.steps,
+            cfg_scale: request.cfg_scale,
+            negative_prompt: request.negative_prompt,
+            seed: request.seed,
+            image: request.image,
+          }),
+          signal: imgController.signal,
+        }, accessTokenRef.current);
 
-      await humanDelay();
+        if (imgController.signal.aborted || !stillOnSameConversation()) return;
 
-      const res = await authFetch("/api/imagine", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          prompt: request.prompt,
-          modelId: request.modelId,
-          mode: request.mode,
-          aspect_ratio: request.aspect_ratio,
-          steps: request.steps,
-          cfg_scale: request.cfg_scale,
-          negative_prompt: request.negative_prompt,
-          seed: request.seed,
-          image: request.image,
-        }),
-        signal: controller.signal,
-      }, accessTokenRef.current);
+        if (!res.ok) {
+          const errData = await res.json().catch(() => ({ error: "Failed to generate image" }));
+          throw new Error(errData.error || pickRandom(LOCAL_IMAGE_FAIL));
+        }
 
-      if (!res.ok) {
-        const errData = await res.json().catch(() => ({ error: "Failed to generate image" }));
-        throw new Error(errData.error || pickRandom(LOCAL_IMAGE_FAIL));
+        const data = await res.json();
+        if (!data.image) {
+          throw new Error(pickRandom(LOCAL_IMAGE_FAIL));
+        }
+
+        if (imgController.signal.aborted || !stillOnSameConversation()) return;
+
+        if (data.revisedPrompt) {
+          setLastRevisedPrompt(data.revisedPrompt);
+        }
+
+        const captionText = request.mode === "edit"
+          ? pickRandom(["here's the edit", "done", "how's this"])
+          : pickRandom(LOCAL_IMAGE_CAPTIONS);
+
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === herMessageId
+              ? { ...m, content: captionText, image: data.image, imageLoading: false, timestamp: Date.now() }
+              : m
+          )
+        );
+        setForceScrollTrigger((n) => n + 1);
+
+        persistAssistantMessage(startingConvoId, userId, captionText, herMessageId, data.image, refreshConversations);
+      } catch (err) {
+        if (err instanceof DOMException && err.name === "AbortError") return;
+        if (!stillOnSameConversation()) return;
+        const raw = err instanceof Error ? err.message : "something went wrong";
+        const friendly = mapStudioError(raw);
+        console.warn(`[HER Studio] Generation error (model: ${request.modelId}, mode: ${request.mode}):`, raw);
+        setStudioError(friendly);
+        setStudioOpen(true);
+        setMessages((prev) => prev.filter((m) => m.id !== herMessageId));
+      } finally {
+        if (explicitImageAbortRef.current === imgController) {
+          explicitImageAbortRef.current = null;
+        }
       }
-
-      const data = await res.json();
-      if (!data.image) {
-        throw new Error(pickRandom(LOCAL_IMAGE_FAIL));
-      }
-
-      // Store the optimized prompt if the server returned one
-      // (visible next time the user opens the studio — no auto-reopen)
-      if (data.revisedPrompt) {
-        setLastRevisedPrompt(data.revisedPrompt);
-      }
-
-      const captionText = request.mode === "edit"
-        ? pickRandom(["here's the edit", "done", "how's this"])
-        : pickRandom(LOCAL_IMAGE_CAPTIONS);
-
-      setMessages((prev) =>
-        prev.map((m) =>
-          m.id === herMessageId
-            ? { ...m, content: captionText, image: data.image, imageLoading: false, timestamp: Date.now() }
-            : m
-        )
-      );
-      setForceScrollTrigger((n) => n + 1);
-
-      persistAssistantMessage(convoId, userId, captionText, herMessageId, data.image, refreshConversations);
-    } catch (err) {
-      if (err instanceof DOMException && err.name === "AbortError") return;
-      const raw = err instanceof Error ? err.message : "something went wrong";
-      const friendly = mapStudioError(raw);
-      console.warn(`[HER Studio] Generation error (model: ${request.modelId}, mode: ${request.mode}):`, raw);
-      setStudioError(friendly);
-      setStudioOpen(true); // Re-open studio to show the inline error
-      setMessages((prev) => prev.filter((m) => m.id !== herMessageId));
-    } finally {
-      setIsTyping(false);
-      setIsStreaming(false);
-      sendingRef.current = false;
-      if (abortRef.current === controller) abortRef.current = null;
-    }
+    })();
   }, [activeConvoId, refreshConversations, LOCAL_IMAGE]);
 
   // ── New chat / start over ──
@@ -2283,6 +2330,7 @@ export default function ChatPage() {
         isAuthenticated={isAuthenticated}
         loading={historyLoading}
         unreadIds={unreadIds}
+        onSignInClick={openAuth}
         accessToken={accessTokenRef.current}
       />
 
@@ -2411,7 +2459,6 @@ export default function ChatPage() {
           <ImageStudio
             key={studioKey}
             onGenerate={handleStudioGenerate}
-            disabled={isTyping || isStreaming}
             onClose={closeStudio}
             lastRevisedPrompt={lastRevisedPrompt}
             studioError={studioError}
