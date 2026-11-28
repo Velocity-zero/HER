@@ -25,7 +25,10 @@ export interface VoicePlayerOptions {
 
 interface QueuedItem {
   id: string;
+  /** Clean text for live captions and browser SpeechSynthesis fallback */
   text: string;
+  /** Raw text with prosody/paralinguistic tags preserved for /api/tts */
+  ttsText: string;
   bufferPromise?: Promise<AudioBuffer | null>;
   buffer?: AudioBuffer | null;
 }
@@ -104,10 +107,13 @@ export class VoicePlayer {
 
   /**
    * Queue a sentence for playback and begin prefetching its audio in the background.
+   * Preserves raw prosody tags (e.g. [whispering], [excited]) when calling /api/tts
+   * while displaying clean captions.
    */
   public enqueue(sentence: string): void {
-    const text = cleanSentence(sentence);
-    if (!text) return;
+    const displayText = cleanSentence(sentence);
+    if (!displayText) return;
+    const ttsText = sentence.trim();
 
     if (!this.abortController) {
       this.abortController = new AbortController();
@@ -117,11 +123,12 @@ export class VoicePlayer {
 
     const item: QueuedItem = {
       id: Math.random().toString(36).substring(2, 9),
-      text,
+      text: displayText,
+      ttsText,
     };
 
     // Prefetch audio buffer in the background immediately via decoupled TTSManager
-    item.bufferPromise = this.fetchAndDecodeAudio(text, this.abortController.signal);
+    item.bufferPromise = this.fetchAndDecodeAudio(ttsText, this.abortController.signal);
 
     this.queue.push(item);
 
@@ -196,8 +203,11 @@ export class VoicePlayer {
           this.options.onSentenceStart?.(current.text);
           await this.playBuffer(buffer);
           this.options.onSentenceEnd?.(current.text);
-        } else {
-          console.warn("[VoicePlayer] Skipping unrendered sentence:", current.text);
+        } else if (!this.abortController?.signal.aborted) {
+          // Graceful browser SpeechSynthesis fallback when /api/tts is unavailable
+          this.options.onSentenceStart?.(current.text);
+          await this.speakWithBrowserFallback(current.text, this.abortController?.signal);
+          this.options.onSentenceEnd?.(current.text);
         }
       } catch (playErr) {
         console.error("[VoicePlayer] Playback error:", playErr);
@@ -261,6 +271,54 @@ export class VoicePlayer {
         clearTimeout(watchdog);
         console.warn("[VoicePlayer] Source start failed:", err);
         finish();
+      }
+    });
+  }
+
+  /**
+   * Fallback speech synthesis via browser Web Speech API when server TTS fails or is offline.
+   */
+  private speakWithBrowserFallback(text: string, signal?: AbortSignal): Promise<void> {
+    if (
+      typeof window === "undefined" ||
+      !("speechSynthesis" in window) ||
+      typeof SpeechSynthesisUtterance === "undefined" ||
+      signal?.aborted
+    ) {
+      return Promise.resolve();
+    }
+
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(watchdog);
+        signal?.removeEventListener("abort", onAbort);
+        resolve();
+      };
+
+      const onAbort = () => {
+        try {
+          window.speechSynthesis.cancel();
+        } catch {}
+        done();
+      };
+
+      signal?.addEventListener("abort", onAbort, { once: true });
+
+      const estimatedMs = Math.max(2500, text.split(/\s+/).length * 450 + 1500);
+      const watchdog = setTimeout(done, estimatedMs);
+
+      try {
+        const utterance = new SpeechSynthesisUtterance(text);
+        utterance.lang = "en-US";
+        utterance.rate = 1.0;
+        utterance.onend = done;
+        utterance.onerror = done;
+        window.speechSynthesis.speak(utterance);
+      } catch {
+        done();
       }
     });
   }

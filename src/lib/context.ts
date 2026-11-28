@@ -112,6 +112,8 @@ export interface ContextOptions {
   antiRepetitionInstruction?: string;
   /** IANA timezone name from the user's browser */
   userTimezone?: string;
+  /** True when replying during a live voice/phone call */
+  callMode?: boolean;
 }
 
 /**
@@ -145,13 +147,15 @@ export function buildContext(
   // Build memory context (supplied externally by the client via /api/memory)
   const memory = options.memoryContext ?? null;
 
-  // Assemble system prompt with all layers
+  // Assemble system prompt with all layers (passing live recent messages to internal mind)
   const systemContent = buildSystemPrompt({
     mode: options.mode,
     rapportLevel: (options.rapportLevel ?? 0) as import("./rapport").RapportLevel,
     conversationSummary: summary ?? undefined,
     memoryContext: memory ?? undefined,
     userTimezone: options.userTimezone,
+    callMode: options.callMode,
+    recentMessages: recentMessages.map((m) => ({ role: m.role, content: m.content })),
     continuityContext: [
       options.continuityContext,
       options.responseModeInstruction,

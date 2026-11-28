@@ -472,67 +472,30 @@ export function rankNarrativeMemories(
 export function groupMemoriesIntoStories(
   memories: MemoryEntry[]
 ): { storyName: string; memories: MemoryEntry[] }[] {
-  const storyRules: { name: string; match: (fact: string, cat: MemoryCategory) => boolean }[] = [
+  const storyRules: { name: string; pattern: RegExp }[] = [
     {
       name: "Career & Ambition",
-      match: (f) =>
-        f.includes("internship") ||
-        f.includes("job") ||
-        f.includes("company") ||
-        f.includes("salary") ||
-        f.includes("offer") ||
-        f.includes("career") ||
-        f.includes("work") ||
-        f.includes("opportunity"),
+      pattern: /\b(internship|job|company|salary|offer|career|work|interview|opportunity|opportunities|promotion)\b/i,
     },
     {
-      name: "HER Development",
-      match: (f) =>
-        f.includes("her") ||
-        f.includes("codebase") ||
-        f.includes("building") ||
-        f.includes("project") ||
-        f.includes("programming") ||
-        f.includes("app"),
+      name: "Projects & Building",
+      pattern: /\b(codebase|programming|coding|software|developer|building|project|projects|app|application|startup|side\s+project)\b/i,
     },
     {
       name: "Fitness & Discipline",
-      match: (f) =>
-        f.includes("gym") ||
-        f.includes("discipline") ||
-        f.includes("workout") ||
-        f.includes("fitness") ||
-        f.includes("sleep") ||
-        f.includes("routine"),
+      pattern: /\b(gym|discipline|workout|workouts|fitness|sleep|routine|running|health|exercise)\b/i,
     },
     {
       name: "University & Studies",
-      match: (f) =>
-        f.includes("university") ||
-        f.includes("college") ||
-        f.includes("study") ||
-        f.includes("exam") ||
-        f.includes("degree"),
+      pattern: /\b(university|college|study|studying|exam|exams|degree|semester|course|campus)\b/i,
     },
     {
       name: "Relationships & Family",
-      match: (f) =>
-        f.includes("family") ||
-        f.includes("friend") ||
-        f.includes("relationship") ||
-        f.includes("home") ||
-        f.includes("parents"),
+      pattern: /\b(family|friend|friends|relationship|dating|partner|home|parents|mother|father|sister|brother)\b/i,
     },
     {
       name: "Creative Projects & Reading",
-      match: (f) =>
-        f.includes("read") ||
-        f.includes("book") ||
-        f.includes("white nights") ||
-        f.includes("music") ||
-        f.includes("lo-fi") ||
-        f.includes("art") ||
-        f.includes("creative"),
+      pattern: /\b(read|reading|book|books|novel|music|lo-fi|art|creative|writing|painting|film|movie)\b/i,
     },
   ];
 
@@ -540,10 +503,9 @@ export function groupMemoriesIntoStories(
   const ungrouped: MemoryEntry[] = [];
 
   for (const m of memories) {
-    const fLower = m.fact.toLowerCase();
     let placed = false;
     for (const rule of storyRules) {
-      if (rule.match(fLower, m.category)) {
+      if (rule.pattern.test(m.fact)) {
         if (!grouped[rule.name]) grouped[rule.name] = [];
         grouped[rule.name].push(m);
         placed = true;

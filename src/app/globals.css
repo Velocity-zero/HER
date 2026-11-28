@@ -4,6 +4,8 @@
 /* Warm, analog, intimate — like handwritten letters on cream paper */
 
 @theme inline {
+  --font-sans: var(--font-inter), "Inter", system-ui, -apple-system, sans-serif;
+  --font-serif: var(--font-newsreader), Georgia, "Times New Roman", serif;
   --color-her-bg: #F7F2EA;
   --color-her-surface: #EFE6DA;
   --color-her-surface-light: #F3ECE2;
@@ -36,7 +38,7 @@ html {
 body {
   background-color: #F7F2EA;
   color: #2E2723;
-  font-family: "Inter", system-ui, -apple-system, sans-serif;
+  font-family: var(--font-sans);
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   overflow-x: hidden;
@@ -223,6 +225,21 @@ input[type="text"] {
   animation: fadeIn 0.35s ease-out forwards;
 }
 
+@keyframes slideUp {
+  from {
+    opacity: 0;
+    transform: translateY(16px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-slide-up {
+  animation: slideUp 0.28s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
 /* Reply highlight — warm flash when scrolling to a quoted message */
 @keyframes replyHighlight {
   0% { background-color: rgba(201, 110, 90, 0.12); }
@@ -406,7 +423,7 @@ input[type="text"] {
 }
 
 .composer-textarea::placeholder {
-  color: rgba(111, 98, 90, 0.32);
+  color: rgba(111, 98, 90, 0.5);
   font-weight: 300;
   letter-spacing: 0.01em;
   transition: opacity 0.4s ease, transform 0.4s ease;

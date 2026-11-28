@@ -70,6 +70,8 @@ export interface ConversationConfig {
   antiRepetitionInstruction?: string;
   /** IANA timezone name from the user's browser (e.g. "Asia/Kolkata") */
   userTimezone?: string;
+  /** True when the user is speaking in live voice/phone call mode */
+  callMode?: boolean;
 }
 
 // ── Session ────────────────────────────────────────────────
@@ -98,6 +100,8 @@ export interface ChatRequest {
   antiRepetitionInstruction?: string;
   /** IANA timezone name from the user's browser */
   userTimezone?: string;
+  /** True when the user is on a live phone call (triggers crisp spoken-reply overlay) */
+  callMode?: boolean;
 }
 
 export interface ChatResponse {

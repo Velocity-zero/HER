@@ -53,10 +53,10 @@ export function pickUnique<T>(items: readonly T[], count: number): T[] {
 export const NEW_GREETING_POOL = [
   "hey! i don't think we've met.",
   "oh hi. you're new here, right?",
-  "hey. first time? cool, i'm HER.",
+  "hey. first time? cool, i'm satya.",
   "hi there. what's your name?",
   "hey! so what brings you here?",
-  "hi. i'm HER. what should i call you?",
+  "hi. i'm satyabhama — call me satya. what should i call you?",
 ] as const;
 
 export const RETURNING_GREETING_POOL = [

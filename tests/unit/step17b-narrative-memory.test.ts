@@ -74,9 +74,9 @@ test("STEP 17B — Narrative Memory Retrieval & Human-Like Internal Reflection",
   // 3. Verify groupMemoriesIntoStories
   const stories = groupMemoriesIntoStories(ranked);
   const careerStory = stories.find((s) => s.storyName === "Career & Ambition");
-  const herStory = stories.find((s) => s.storyName === "HER Development");
+  const projectStory = stories.find((s) => s.storyName === "Projects & Building");
   assert.ok(careerStory !== undefined, "Should group career-related memories into Career & Ambition");
-  assert.ok(herStory !== undefined, "Should group HER-related memories into HER Development");
+  assert.ok(projectStory !== undefined, "Should group project/building memories into Projects & Building");
   assert.equal(careerStory?.memories.length, 3, "Career story should contain 3 internship/company memories");
 
   // 4. Verify formatMemoryForPrompt builds coherent story threads (with arrows ->)

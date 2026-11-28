@@ -31,7 +31,7 @@ self.addEventListener("push", (event) => {
 
   try {
     const payload = event.data.json();
-    const title = payload.title || "HER";
+    const title = payload.title || "Satya";
     const data = payload.data || {};
     const tag = data.conversationId ? `her-${data.conversationId}` : "her-notification";
     const options = {

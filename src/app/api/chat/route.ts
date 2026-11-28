@@ -127,6 +127,7 @@ export async function POST(req: NextRequest) {
       responseModeInstruction: body.responseModeInstruction,
       antiRepetitionInstruction: body.antiRepetitionInstruction,
       userTimezone: body.userTimezone,
+      callMode: body.callMode,
     });
     trace.stage("prompt_assembly_end", { payloadMessages: payload.length });
 
@@ -180,6 +181,7 @@ export async function POST(req: NextRequest) {
         responseModeInstruction: undefined,
         antiRepetitionInstruction: undefined,
         userTimezone: body.userTimezone,
+        callMode: body.callMode,
       });
     }
 
@@ -296,6 +298,7 @@ export async function POST(req: NextRequest) {
         mode: body.mode || "default",
         rapportLevel: body.rapportLevel,
         userTimezone: body.userTimezone,
+        callMode: body.callMode,
       });
       reply = await generateReply(lightweight);
     }

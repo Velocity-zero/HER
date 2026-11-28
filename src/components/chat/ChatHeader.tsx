@@ -16,15 +16,17 @@ interface ChatHeaderProps {
   onHistoryOpen?: () => void;
   /** Opens the magic-link sign-in modal. Shown for guests in place of the history icon. */
   onSignInClick?: () => void;
-  /** Opens the hands-free Earbud voice mode. */
+  /** Opens the hands-free phone call mode. */
   onEarbudOpen?: () => void;
-  /** Whether earbud voice mode is currently active. */
+  /** Whether phone call mode is currently active. */
   isEarbudActive?: boolean;
+  /** Shows an unread indicator dot on the history drawer button. */
+  hasUnread?: boolean;
   /** Kept for API compatibility; no longer used by the header itself. */
   accessToken?: string | null;
 }
 
-export default function ChatHeader({ onClear, onHistoryOpen, onSignInClick, onEarbudOpen, isEarbudActive }: ChatHeaderProps) {
+export default function ChatHeader({ onClear, onHistoryOpen, onSignInClick, onEarbudOpen, isEarbudActive, hasUnread }: ChatHeaderProps) {
   const [confirming, setConfirming] = useState(false);
   const { isAuthenticated, loading } = useAuth();
 
@@ -46,14 +48,14 @@ export default function ChatHeader({ onClear, onHistoryOpen, onSignInClick, onEa
 
   return (
     <header className="relative flex shrink-0 items-center justify-between px-4 py-3.5 sm:px-5 sm:py-4 md:px-6 md:py-5">
-      {/* Left â€” history (icon only, the gateway to identity & settings) */}
+      {/* Left — history (icon only, the gateway to identity & settings) */}
       <div className="flex items-center">
         {!loading && isAuthenticated && onHistoryOpen ? (
           <button
             onClick={onHistoryOpen}
-            className="flex min-h-[44px] min-w-[44px] items-center justify-center text-her-text-muted/40 transition-colors duration-300 hover:text-her-text-muted/65 active:text-her-text-muted/55 focus-visible:outline-none focus-visible:text-her-text-muted/65"
+            className="relative flex min-h-[44px] min-w-[44px] items-center justify-center text-her-text-muted/60 transition-colors duration-300 hover:text-her-text-muted/85 active:text-her-text-muted/75 focus-visible:outline-none focus-visible:text-her-text-muted/85"
             title="Conversations & settings"
-            aria-label="Open conversations and settings"
+            aria-label={hasUnread ? "Open conversations and settings (unread messages)" : "Open conversations and settings"}
           >
             <svg
               xmlns="http://www.w3.org/2000/svg"
@@ -67,11 +69,17 @@ export default function ChatHeader({ onClear, onHistoryOpen, onSignInClick, onEa
                 clipRule="evenodd"
               />
             </svg>
+            {hasUnread && (
+              <span
+                aria-hidden="true"
+                className="absolute right-2.5 top-2.5 h-[7px] w-[7px] rounded-full bg-her-accent ring-2 ring-her-bg"
+              />
+            )}
           </button>
         ) : !loading && !isAuthenticated && onSignInClick ? (
           <button
             onClick={onSignInClick}
-            className="min-h-[44px] rounded-full px-3 py-1 text-[10px] tracking-[0.1em] text-her-text-muted/40 transition-colors duration-300 hover:text-her-text-muted/65 active:text-her-text-muted/55 focus-visible:outline-none focus-visible:text-her-text-muted/65"
+            className="min-h-[44px] rounded-full px-3 py-1 text-[10.5px] tracking-[0.1em] text-her-text-muted/60 transition-colors duration-300 hover:text-her-text-muted/85 active:text-her-text-muted/75 focus-visible:outline-none focus-visible:text-her-text-muted/85"
             aria-label="Sign in"
           >
             sign in
@@ -82,27 +90,27 @@ export default function ChatHeader({ onClear, onHistoryOpen, onSignInClick, onEa
         )}
       </div>
 
-      {/* Center branding â€” alive, breathing */}
-      <div className="absolute left-1/2 -translate-x-1/2 flex items-center gap-2">
-        <div className="animate-breathe h-[6px] w-[6px] rounded-full bg-her-accent/70 shadow-[0_0_10px_2px_rgba(201,110,90,0.06)] sm:h-[7px] sm:w-[7px]" />
-        <span className="text-[12px] font-light tracking-[0.22em] text-her-text-muted/55 sm:text-[13px] sm:tracking-[0.25em]">
-          HER
+      {/* Center branding — alive, breathing */}
+      <div className="absolute left-1/2 -translate-x-1/2 flex items-center gap-2" title="Satyabhama">
+        <div className="animate-breathe h-[6px] w-[6px] rounded-full bg-her-accent/80 shadow-[0_0_10px_2px_rgba(201,110,90,0.08)] sm:h-[7px] sm:w-[7px]" />
+        <span className="font-serif text-[15px] font-normal tracking-[0.12em] text-her-text/80 sm:text-[16px] sm:tracking-[0.14em]">
+          Satya
         </span>
       </div>
 
-      {/* Right — Earbud Mode & primary action */}
+      {/* Right — Phone Call & primary action */}
       <div className="flex items-center gap-0.5 sm:gap-1">
         {onEarbudOpen && (
           <button
             onClick={onEarbudOpen}
-            aria-label="Call Samantha"
-            title="Call Samantha (Phone Call Mode)"
+            aria-label="Call Satya"
+            title="Call Satya (Phone Call Mode)"
             className={`
               flex min-h-[44px] min-w-[44px] items-center justify-center rounded-full
               transition-all duration-300 ease-out active:scale-[0.92]
               ${isEarbudActive
-                ? "text-her-accent"
-                : "text-her-text-muted/40 hover:text-her-text-muted/65"
+                ? "text-her-accent bg-her-accent/10"
+                : "text-her-text-muted/60 hover:text-her-text-muted/85 hover:bg-her-surface/50"
               }
             `}
           >
@@ -122,11 +130,11 @@ export default function ChatHeader({ onClear, onHistoryOpen, onSignInClick, onEa
             onClick={handleClearClick}
             aria-label={confirming ? "Confirm clear conversation" : isAuthenticated ? "Start a new chat" : "Start over"}
             className={`
-              min-h-[44px] rounded-full px-3 py-1 text-[10px] tracking-[0.1em]
+              min-h-[44px] rounded-full px-3 py-1 text-[10.5px] tracking-[0.1em]
               transition-all duration-300 ease-out active:scale-[0.96]
               ${confirming
-                ? "bg-her-accent/10 text-her-accent"
-                : "text-her-text-muted/40 hover:text-her-text-muted/65"
+                ? "bg-her-accent/12 text-her-accent font-medium"
+                : "text-her-text-muted/60 hover:text-her-text-muted/85"
               }
             `}
           >

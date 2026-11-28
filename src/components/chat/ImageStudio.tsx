@@ -306,7 +306,7 @@ export default function ImageStudio({ onGenerate, disabled = false, onClose, las
   // Inline validation message
   const validationMessage = showValidation
     ? !prompt.trim()
-      ? "tell her what to create."
+      ? "tell satya what to create."
       : mode === "edit" && !sourceImage
         ? "she needs an image to refine."
         : null
@@ -467,15 +467,15 @@ export default function ImageStudio({ onGenerate, disabled = false, onClose, las
           </div>
         )}
 
-        {/* Her Interpretation — shown only when enhancement produced a meaningfully different result */}
+        {/* Satya's Interpretation — shown only when enhancement produced a meaningfully different result */}
         {lastRevisedPrompt && (
           <div className="mb-3">
             <button
               onClick={() => setRevisedOpen((v) => !v)}
-              className="flex items-center gap-1.5 text-[10px] tracking-[0.06em] uppercase text-her-text-muted/30 transition-colors duration-200 hover:text-her-text-muted/45"
+              className="flex items-center gap-1.5 text-[10px] tracking-[0.06em] uppercase text-her-text-muted/50 transition-colors duration-200 hover:text-her-text-muted/75"
             >
               <ChevronIcon open={revisedOpen} />
-              Her Interpretation
+              Satya&apos;s Interpretation
             </button>
             {revisedOpen && (
               <div className="animate-fade-in mt-1.5 rounded-[12px] border border-her-border/10 bg-her-bg/30 px-3.5 py-2.5">
@@ -717,7 +717,7 @@ export default function ImageStudio({ onGenerate, disabled = false, onClose, las
               : (generatingLabel || "she's imagining…")
             : mode === "edit"
             ? "transform"
-            : "create with her"
+            : "create with satya"
           }
         </button>
       </div>

@@ -690,63 +690,78 @@ export default function ChatPage() {
    */
   const handleReactionRef = useRef<(messageId: string, emoji: string, reactor: "user" | "her") => void>(() => {});
 
-  // Fetch rapport stats once on mount (fire-and-forget)
+  // Fetch rapport stats + cross-conversation memory in a single coordinated mount effect
+  // so auto-backfill always sees the resolved totalConversations count instead of racing.
   useEffect(() => {
-    getEffectiveUserId().then((userId) =>
-      getUserRapportStats(userId).then((stats) => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const userId = await getEffectiveUserId();
+        if (cancelled) return;
+
+        // Build optional initial context from any restored local messages
+        const initialCtx = messagesRef.current
+          .filter((m) => m.id !== "greeting")
+          .slice(-4)
+          .map((m) => m.content)
+          .join(" ")
+          .slice(0, 300);
+        const ctxParam = initialCtx ? `&context=${encodeURIComponent(initialCtx)}` : "";
+
+        const [stats, memRes] = await Promise.all([
+          getUserRapportStats(userId).catch(() => ({ totalConversations: 0, totalUserMessages: 0 })),
+          authFetch(`/api/memory?userId=${encodeURIComponent(userId)}${ctxParam}`, {}, accessTokenRef.current)
+            .then((r) => r.json())
+            .catch(() => ({ memoryContext: null })),
+        ]);
+        if (cancelled) return;
+
         rapportStatsRef.current = stats;
-        const currentUserMsgs = messages.filter((m) => m.role === "user").length;
+        const currentUserMsgs = messagesRef.current.filter((m) => m.role === "user").length;
         const level = computeRapportLevel({
           ...stats,
           currentMessageCount: currentUserMsgs,
         });
         setRapportLevel(level);
 
-        // If rapport > 0, regenerate surface copy with appropriate greetings
-        // (only if still on the initial greeting — don't disrupt ongoing chat)
-        if (level > 0 && messages.length === 1 && messages[0].id === "greeting") {
+        if (level > 0 && messagesRef.current.length === 1 && messagesRef.current[0].id === "greeting") {
           const freshCopy = createSurfaceCopyBundle(level);
           setSurfaceCopy(freshCopy);
           setMessages([createGreeting(freshCopy.greeting)]);
         }
-      })
-    ).catch(() => {});
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
 
-  // Fetch cross-conversation memory on mount (+ auto-backfill if needed)
-  useEffect(() => {
-    getEffectiveUserId().then((userId) => {
-      authFetch(`/api/memory?userId=${encodeURIComponent(userId)}`, {}, accessTokenRef.current)
-        .then((res) => res.json())
-        .then((data) => {
-          if (data.memoryContext) {
-            setMemoryContext(data.memoryContext);
-            debug("[HER] Memory loaded");
-          } else if (rapportStatsRef.current.totalConversations >= 2) {
-            // User has past conversations but no memories — run backfill once
-            debug("[HER] No memories found — running backfill");
-            authFetch("/api/memory/backfill", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ userId }),
-            }, accessTokenRef.current)
+        if (memRes?.memoryContext) {
+          setMemoryContext(memRes.memoryContext);
+          debug("[HER] Memory loaded");
+        } else if (stats.totalConversations >= 2) {
+          // User has past conversations but no memories — run backfill once
+          debug("[HER] No memories found — running backfill");
+          const bfRes = await authFetch("/api/memory/backfill", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ userId }),
+          }, accessTokenRef.current)
+            .then((r) => r.json())
+            .catch(() => null);
+          if (cancelled) return;
+          debug("[HER] Backfill complete", bfRes?.extracted ?? 0);
+          if (bfRes?.extracted > 0) {
+            const refreshed = await authFetch(
+              `/api/memory?userId=${encodeURIComponent(userId)}${ctxParam}`,
+              {},
+              accessTokenRef.current
+            )
               .then((r) => r.json())
-              .then((result) => {
-                debug("[HER] Backfill complete", result?.extracted ?? 0);
-                if (result.extracted > 0) {
-                  // Re-fetch memory context now that backfill is done
-                  authFetch(`/api/memory?userId=${encodeURIComponent(userId)}`, {}, accessTokenRef.current)
-                    .then((r2) => r2.json())
-                    .then((d) => { if (d.memoryContext) setMemoryContext(d.memoryContext); })
-                    .catch(() => {});
-                }
-              })
-              .catch(() => {});
+              .catch(() => null);
+            if (!cancelled && refreshed?.memoryContext) {
+              setMemoryContext(refreshed.memoryContext);
+            }
           }
-        })
-        .catch(() => {});
-    }).catch(() => {});
+        }
+      } catch {}
+    })();
+    return () => { cancelled = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // Step EXP+1: load the current interaction texture (behavioral signals only).
@@ -900,6 +915,27 @@ export default function ChatPage() {
       }
       setMessages(uiMessages);
       setHasMoreMessages(total > dbMessages.length);
+
+      // Refresh ranked memory context using the newly opened conversation's recent turns
+      const convoCtx = uiMessages
+        .filter((m) => m.id !== "greeting")
+        .slice(-4)
+        .map((m) => m.content)
+        .join(" ")
+        .slice(0, 300);
+      if (convoCtx) {
+        getEffectiveUserId()
+          .then((uid) =>
+            authFetch(
+              `/api/memory?userId=${encodeURIComponent(uid)}&context=${encodeURIComponent(convoCtx)}`,
+              {},
+              accessTokenRef.current
+            )
+          )
+          .then((r) => r.json())
+          .then((d) => { if (d?.memoryContext) setMemoryContext(d.memoryContext); })
+          .catch(() => {});
+      }
     } else {
       // Conversation exists but has no messages — show greeting
       const greetingText = storedGreeting ?? surfaceCopyRef.current.greeting;
@@ -1458,6 +1494,7 @@ export default function ChatPage() {
           responseModeInstruction,
           antiRepetitionInstruction,
           userTimezone: detectUserTimezone(),
+          callMode: earbudOpenRef.current,
         }),
         signal: controller.signal,
       }, accessTokenRef.current);
@@ -1598,8 +1635,10 @@ export default function ChatPage() {
         })();
       }
 
-      // ── HER auto-react: maybe react to the user's message with an emoji ──
-      maybeHerReact(userMessage, fullText, handleReactionRef.current, accessTokenRef.current);
+      // ── Satya auto-react: skip during live phone call so audio focus stays uninterrupted ──
+      if (!earbudOpenRef.current) {
+        maybeHerReact(userMessage, fullText, handleReactionRef.current, accessTokenRef.current);
+      }
 
       // ── Temporal intent detection (fire-and-forget, auth users only) ──
       // Detects future events/tasks in the user's message and schedules follow-ups
@@ -1693,28 +1732,26 @@ export default function ChatPage() {
       }
 
       // ── Implicit image generation (auto pipeline) ──
-      // Fire in background, in parallel with the rest of the response cycle.
-      // If the classifier says yes, an image arrives later as a NEW HER message
-      // with a contextual delivery caption — never interrupting the active flow.
-      // Cancel any previous auto-image first — we only ever care about the
-      // most recent turn's pending image.
+      // Suppress during live phone calls so unsolicited images don't interrupt spoken flow.
       autoImageAbortRef.current?.abort();
-      const autoImageController = new AbortController();
-      autoImageAbortRef.current = autoImageController;
-      maybeAutoGenerateImage(
-        updatedMessages,
-        userId,
-        convoId,
-        accessTokenRef.current,
-        setMessages,
-        setForceScrollTrigger,
-        refreshConversations,
-        autoImageController.signal,
-      ).finally(() => {
-        if (autoImageAbortRef.current === autoImageController) {
-          autoImageAbortRef.current = null;
-        }
-      });
+      if (!earbudOpenRef.current) {
+        const autoImageController = new AbortController();
+        autoImageAbortRef.current = autoImageController;
+        maybeAutoGenerateImage(
+          updatedMessages,
+          userId,
+          convoId,
+          accessTokenRef.current,
+          setMessages,
+          setForceScrollTrigger,
+          refreshConversations,
+          autoImageController.signal,
+        ).finally(() => {
+          if (autoImageAbortRef.current === autoImageController) {
+            autoImageAbortRef.current = null;
+          }
+        });
+      }
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") {
         return;
@@ -1760,6 +1797,22 @@ export default function ChatPage() {
     voicePlayer.stopSpeaking();
     setSpeakingMessageId(null);
   }, [voicePlayer]);
+
+  const handleStopGenerating = useCallback(() => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    setIsTyping(false);
+    setIsStreaming(false);
+    sendingRef.current = false;
+    // Remove an empty assistant placeholder if stopped before the first token arrived
+    setMessages((prev) => {
+      const last = prev[prev.length - 1];
+      if (last && last.role === "assistant" && (last.content.trim() === "" || last.isPlaceholder)) {
+        return prev.slice(0, -1);
+      }
+      return prev;
+    });
+  }, []);
 
   const handleRetry = useCallback(() => {
     if (!retryContent || sendingRef.current) return;
@@ -2196,6 +2249,8 @@ export default function ChatPage() {
   const consumePrefill = useCallback(() => setPrefillText(null), []);
   const clearStudioError = useCallback(() => setStudioError(null), []);
 
+  const isFreshGreetingOnly = !isTyping && messages.length === 1 && messages[0].id === "greeting";
+
   return (
     <div className="animate-page-enter flex h-full flex-col overflow-hidden bg-her-bg">
       <ChatHeader
@@ -2204,10 +2259,11 @@ export default function ChatPage() {
         onSignInClick={openAuth}
         onEarbudOpen={toggleEarbud}
         isEarbudActive={earbudOpen}
+        hasUnread={unreadIds.size > 0}
         accessToken={accessTokenRef.current}
       />
 
-      {/* Conversation mode selector — auto-hides after a few seconds */}
+      {/* Conversation mode selector — always subtly accessible */}
       <ModeSelector
         mode={conversationMode}
         onChange={setConversationMode}
@@ -2245,15 +2301,10 @@ export default function ChatPage() {
 
       <ChatWindow<Message>
         key={sessionKey}
-        items={messages}
+        items={isFreshGreetingOnly ? [] : messages}
         itemKey={(m) => m.id}
         forceScrollTrigger={forceScrollTrigger}
-        anchorToBottom={
-          // Let EmptyState breathe: only anchor to the bottom once a real
-          // conversation has started. The greeting-only state renders its
-          // own centered UI and shouldn't be shoved against the input.
-          !(messages.length === 1 && messages[0].id === "greeting")
-        }
+        anchorToBottom={!isFreshGreetingOnly}
         onScrollNearTop={hasMoreMessages && !loadingOlder ? handleLoadOlder : undefined}
         renderItem={(msg, i) => {
           const isGeneratedImage = !!msg.image && msg.role === "assistant" && !msg.imageLoading;
@@ -2312,12 +2363,12 @@ export default function ChatPage() {
               </div>
             )}
 
-            {/* Empty state — shown when conversation only has the greeting */}
-            {!isTyping && messages.length === 1 && messages[0].id === "greeting" && (
+            {/* Empty state — unified single greeting + starter chips when chat is fresh */}
+            {isFreshGreetingOnly && (
               <EmptyState
                 onSuggestion={setPrefillText}
                 suggestions={surfaceCopy.starterPrompts}
-                openingLine={surfaceCopy.openingLine}
+                openingLine={messages[0]?.content || surfaceCopy.openingLine}
                 openingSubtext={surfaceCopy.openingSubtext}
               />
             )}
@@ -2376,13 +2427,12 @@ export default function ChatPage() {
 
       <ChatInput
         onSend={handleSend}
-        disabled={isTyping || isStreaming}
+        isGenerating={isTyping || isStreaming}
+        onStop={handleStopGenerating}
         prefillText={prefillText ?? undefined}
         onPrefillConsumed={consumePrefill}
         onToggleStudio={toggleStudio}
         studioOpen={studioOpen}
-        onToggleEarbud={toggleEarbud}
-        earbudActive={earbudOpen}
         replyingTo={replyingTo}
         onCancelReply={cancelReply}
       />

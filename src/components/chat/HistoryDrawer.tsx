@@ -365,16 +365,16 @@ export default function HistoryDrawer({
           </p>
         </button>
 
-        {/* Overflow menu trigger */}
+        {/* Overflow menu trigger — always subtly visible on touch devices, hover-revealed on desktop */}
         <button
           onClick={(e) => {
             e.stopPropagation();
             toggleMenu(convo.id);
           }}
-          className={`mr-1.5 mt-2.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-full transition-all duration-200 ${
+          className={`mr-1.5 mt-2.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-full transition-all duration-200 focus-visible:text-her-text-muted/80 ${
             isMenuOpen
-              ? "text-her-text-muted/60 bg-her-surface/80"
-              : "text-her-text-muted/0 group-hover:text-her-text-muted/30 hover:!text-her-text-muted/55"
+              ? "text-her-text-muted/80 bg-her-surface/80"
+              : "text-her-text-muted/45 sm:text-her-text-muted/0 sm:group-hover:text-her-text-muted/55 hover:!text-her-text-muted/80"
           }`}
           aria-label="Conversation actions"
         >

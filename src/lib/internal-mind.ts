@@ -95,22 +95,21 @@ export function deriveRelationshipFamiliarity(
 export function extractAttentionFromMemories(
   memories: { fact: string; category?: string }[]
 ): AttentionTopic[] {
-  const canonicalTopics: { name: string; keywords: string[]; baseWeight: number }[] = [
-    { name: "Career & Work", keywords: ["job", "career", "salary", "offer", "work", "internship", "company", "interview"], baseWeight: 0.9 },
-    { name: "HER development", keywords: ["her", "codebase", "building", "programming", "app", "project", "ai"], baseWeight: 0.95 },
-    { name: "University & Studies", keywords: ["university", "college", "exam", "study", "degree", "campus"], baseWeight: 0.8 },
-    { name: "Fitness & Discipline", keywords: ["gym", "fitness", "workout", "run", "sleep", "health", "discipline", "routine"], baseWeight: 0.8 },
-    { name: "Relationships & Family", keywords: ["family", "relationship", "dating", "friend", "partner", "parents", "home"], baseWeight: 0.85 },
-    { name: "Books & Creative Work", keywords: ["book", "reading", "read", "white nights", "art", "music", "lo-fi", "creative", "writing"], baseWeight: 0.8 },
-    { name: "Current Life Transition", keywords: ["moving", "change", "new city", "figuring out", "next step", "searching"], baseWeight: 0.85 },
+  const canonicalTopics: { name: string; pattern: RegExp; baseWeight: number }[] = [
+    { name: "Career & Work", pattern: /\b(job|career|salary|offer|work|internship|company|interview)\b/i, baseWeight: 0.9 },
+    { name: "Projects & Building", pattern: /\b(codebase|building|programming|coding|software|app|application|project|projects|ai)\b/i, baseWeight: 0.95 },
+    { name: "University & Studies", pattern: /\b(university|college|exam|exams|study|studying|degree|campus)\b/i, baseWeight: 0.8 },
+    { name: "Fitness & Discipline", pattern: /\b(gym|fitness|workout|run|running|sleep|health|discipline|routine)\b/i, baseWeight: 0.8 },
+    { name: "Relationships & Family", pattern: /\b(family|relationship|dating|friend|friends|partner|parents|mother|father|home)\b/i, baseWeight: 0.85 },
+    { name: "Books & Creative Work", pattern: /\b(book|books|reading|read|novel|art|music|lo-fi|creative|writing)\b/i, baseWeight: 0.8 },
+    { name: "Current Life Transition", pattern: /\b(moving|change|new city|figuring out|next step|searching)\b/i, baseWeight: 0.85 },
   ];
 
   const results: Record<string, AttentionTopic> = {};
 
   for (const m of memories) {
-    const lower = m.fact.toLowerCase();
     for (const t of canonicalTopics) {
-      if (t.keywords.some((k) => lower.includes(k))) {
+      if (t.pattern.test(m.fact)) {
         if (!results[t.name]) {
           results[t.name] = { topic: t.name, weight: t.baseWeight, lastDiscussed: new Date() };
         } else {
@@ -130,30 +129,30 @@ export function extractAttentionFromMemories(
 export function extractOpenLoopsFromMemories(
   memories: { fact: string; category?: string }[]
 ): OpenLoop[] {
-  const loopRules: { topic: string; test: (text: string) => boolean; getDetail: (text: string) => string }[] = [
+  const loopRules: { topic: string; pattern: RegExp; getDetail: (text: string) => string }[] = [
     {
       topic: "Job search",
-      test: (t) => t.includes("searching for") || t.includes("interview") || t.includes("offer"),
+      pattern: /\b(searching for|interview|offer|job hunt)\b/i,
       getDetail: (t) => t,
     },
     {
-      topic: "Building HER",
-      test: (t) => t.includes("building her") || t.includes("codebase") || t.includes("project"),
+      topic: "Active project",
+      pattern: /\b(building|codebase|project|shipping|launching)\b/i,
       getDetail: (t) => t,
     },
     {
       topic: "Reading a book",
-      test: (t) => t.includes("reading") || t.includes("book") || t.includes("white nights"),
+      pattern: /\b(reading|book|novel)\b/i,
       getDetail: (t) => t,
     },
     {
       topic: "Fitness goal",
-      test: (t) => t.includes("gym") || t.includes("workout") || t.includes("fitness goal"),
+      pattern: /\b(gym|workout|fitness goal|training)\b/i,
       getDetail: (t) => t,
     },
     {
       topic: "Life transition",
-      test: (t) => t.includes("trying to") || t.includes("figuring out") || t.includes("moving") || t.includes("next"),
+      pattern: /\b(trying to|figuring out|moving|next step)\b/i,
       getDetail: (t) => t,
     },
   ];
@@ -162,9 +161,8 @@ export function extractOpenLoopsFromMemories(
   let idCounter = 1;
 
   for (const m of memories) {
-    const lower = m.fact.toLowerCase();
     for (const rule of loopRules) {
-      if (rule.test(lower)) {
+      if (rule.pattern.test(m.fact)) {
         if (!loops.some((l) => l.topic === rule.topic)) {
           loops.push({
             id: `loop_${idCounter++}`,

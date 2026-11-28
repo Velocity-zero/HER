@@ -14,9 +14,12 @@ export default function LandingPage() {
         <div className="animate-breathe mb-7 h-[7px] w-[7px] rounded-full bg-her-accent/45 shadow-[0_0_16px_3px_rgba(201,110,90,0.08)] sm:mb-9 sm:h-2 sm:w-2" />
 
         {/* Title — carries the emotional weight of the page */}
-        <h1 className="text-gradient text-[2.5rem] font-extralight tracking-[0.18em] sm:text-[3.5rem] md:text-[6rem] md:tracking-[0.22em]">
-          HER
+        <h1 className="font-serif text-gradient text-[2.5rem] font-light tracking-[0.06em] sm:text-[3.75rem] md:text-[5rem] md:tracking-[0.08em]">
+          Satyabhama
         </h1>
+        <p className="mt-1.5 text-[11px] font-light tracking-[0.26em] uppercase text-her-text-muted/55 sm:text-[12px]">
+          satya
+        </p>
 
         {/* CTA — a quiet invitation, tightly coupled to the title */}
         <Link

@@ -1,7 +1,8 @@
 import { Message } from "@/lib/types";
 import { isTouchDevice } from "@/lib/utils";
-import { memo, useState, useRef, useCallback, useEffect, type TouchEvent as ReactTouchEvent } from "react";
+import { memo, useState, useRef, useCallback, useEffect, type TouchEvent as ReactTouchEvent, type ReactNode } from "react";
 import { logPipelineStage } from "@/lib/pipeline-logger";
+import { parseMarkdownBlocks, type InlineToken } from "@/lib/markdown";
 import VoiceNotePlayer from "./VoiceNotePlayer";
 
 /**
@@ -71,6 +72,59 @@ function truncateQuote(text: string, max = 80): string {
 
 /** Curated emoji set — small, expressive, fits the vibe */
 const REACTION_EMOJIS = ["❤️", "😂", "😮", "😢", "🔥", "👏"];
+
+/** Render tokenized inline markdown safely */
+function renderInlineTokens(tokens: InlineToken[]): ReactNode[] {
+  return tokens.map((token, idx) => {
+    switch (token.type) {
+      case "bold":
+        return (
+          <strong key={idx} className="font-semibold text-her-text">
+            {token.text}
+          </strong>
+        );
+      case "italic":
+        return (
+          <em key={idx} className="italic text-her-text/90">
+            {token.text}
+          </em>
+        );
+      case "code":
+        return (
+          <code
+            key={idx}
+            className="rounded-md bg-her-text/[0.06] px-1.5 py-0.5 font-mono text-[0.86em] text-her-text/90"
+          >
+            {token.text}
+          </code>
+        );
+      case "link":
+        return (
+          <a
+            key={idx}
+            href={token.href}
+            target="_blank"
+            rel="noopener noreferrer"
+            onClick={(e) => e.stopPropagation()}
+            className="underline decoration-her-accent/45 underline-offset-2 text-her-accent hover:decoration-her-accent transition-colors"
+          >
+            {token.label}
+          </a>
+        );
+      case "voice-tag":
+        return (
+          <span
+            key={idx}
+            className="inline-flex items-center rounded-full bg-her-accent/[0.08] px-1.5 py-0.5 text-[10px] font-medium text-her-accent/80 mx-0.5 align-baseline select-none"
+          >
+            {token.tag}
+          </span>
+        );
+      default:
+        return <span key={idx}>{token.text}</span>;
+    }
+  });
+}
 
 /** Long-press duration in ms to trigger emoji tray on mobile */
 const LONG_PRESS_MS = 400;
@@ -431,10 +485,10 @@ function MessageBubbleInner({
           ...(isUser ? { alignItems: "flex-end" } : { alignItems: "flex-start" }),
         }}
       >
-      {/* Sender label — only for HER */}
+      {/* Sender label — only for Satya */}
       {!isUser && (
-        <span className="mb-1.5 ml-0.5 text-[9px] font-medium tracking-[0.18em] uppercase text-her-accent/40 sm:text-[10px]">
-          her
+        <span className="mb-1.5 ml-0.5 text-[9.5px] font-medium tracking-[0.18em] uppercase text-her-accent/55 sm:text-[10px]">
+          satya
         </span>
       )}
 
@@ -463,7 +517,7 @@ function MessageBubbleInner({
           <button
             type="button"
             onClick={(e) => { e.stopPropagation(); scrollToQuoted(); }}
-            aria-label={`View original message from ${message.replyTo!.role === "user" ? "you" : "her"}`}
+            aria-label={`View original message from ${message.replyTo!.role === "user" ? "you" : "satya"}`}
             className={`mb-1.5 flex w-full cursor-pointer items-start gap-2 rounded-[12px] px-3 py-2 text-left transition-colors duration-200 ${
               isUser
                 ? "bg-her-text/[0.04] hover:bg-her-text/[0.07]"
@@ -471,13 +525,13 @@ function MessageBubbleInner({
             }`}
           >
             <div className={`mt-0.5 h-full w-[2.5px] shrink-0 self-stretch rounded-full ${
-              message.replyTo!.role === "user" ? "bg-her-accent/40" : "bg-her-text-muted/25"
+              message.replyTo!.role === "user" ? "bg-her-accent/45" : "bg-her-text-muted/35"
             }`} />
             <div className="min-w-0 flex-1">
-              <span className="block text-[10px] font-medium tracking-[0.06em] text-her-text-muted/45">
-                {message.replyTo!.role === "user" ? "you" : "her"}
+              <span className="block text-[10px] font-medium tracking-[0.06em] text-her-text-muted/60">
+                {message.replyTo!.role === "user" ? "you" : "satya"}
               </span>
-              <span className="block truncate text-[11px] leading-[1.45] text-her-text-muted/55 sm:text-[12px]">
+              <span className="block truncate text-[11px] leading-[1.45] text-her-text-muted/70 sm:text-[12px]">
                 {truncateQuote(message.replyTo!.content)}
               </span>
             </div>
@@ -575,36 +629,70 @@ function MessageBubbleInner({
             />
           </div>
         ) : hasText && !isThinkingState && !isImageLoading ? (
-          <div className={`msg-text-selectable text-[13.5px] leading-[1.7] tracking-[0.005em] sm:text-[14.5px] sm:leading-[1.75] ${hasImage ? "px-3.5 pb-3 pt-1.5 sm:px-4" : ""}`}>
-            {message.content.split("\n").map((line, i) => {
-              const parts = line.split(/(\[[a-zA-Z_\s-]+\]|\*[a-zA-Z_\s-]+\*)/g);
-              return (
-                <span key={i}>
-                  {i > 0 && <br />}
-                  {parts.map((part, pIdx) => {
-                    if (part.startsWith("[") && part.endsWith("]")) {
-                      return (
-                        <span
-                          key={pIdx}
-                          className="inline-flex items-center rounded-full bg-her-accent/[0.08] px-1.5 py-0.5 text-[10px] font-medium text-her-accent/80 mx-0.5 align-baseline select-none"
-                        >
-                          {part.slice(1, -1)}
-                        </span>
-                      );
-                    }
-                    if (part.startsWith("*") && part.endsWith("*") && part.length > 2) {
-                      return (
-                        <span key={pIdx} className="italic text-her-text-muted/80 font-normal">
-                          {part}
-                        </span>
-                      );
-                    }
-                    return <span key={pIdx}>{part}</span>;
-                  })}
-                </span>
-              );
-            })}
-            {isStreaming && <span className="animate-stream-cursor" />}
+          <div className={`msg-text-selectable space-y-2 text-[13.5px] leading-[1.7] tracking-[0.005em] sm:text-[14.5px] sm:leading-[1.75] ${hasImage ? "px-3.5 pb-3 pt-1.5 sm:px-4" : ""}`}>
+            {(() => {
+              const blocks = parseMarkdownBlocks(message.content);
+              return blocks.map((block, bIdx) => {
+                const isLastBlock = bIdx === blocks.length - 1;
+                if (block.type === "code-block") {
+                  return (
+                    <div
+                      key={bIdx}
+                      className="overflow-x-auto rounded-[12px] border border-her-border/35 bg-her-bg/75 px-3 py-2.5 font-mono text-[12px] leading-[1.55] text-her-text/90"
+                    >
+                      {block.language && (
+                        <div className="mb-1 text-[9.5px] uppercase tracking-[0.1em] text-her-text-muted/55 select-none">
+                          {block.language}
+                        </div>
+                      )}
+                      <pre className="m-0 whitespace-pre">
+                        <code>{block.code}</code>
+                      </pre>
+                      {isStreaming && isLastBlock && <span className="animate-stream-cursor" />}
+                    </div>
+                  );
+                }
+                if (block.type === "ul") {
+                  return (
+                    <ul key={bIdx} className="list-disc space-y-1 pl-5">
+                      {block.items.map((itemTokens, itemIdx) => (
+                        <li key={itemIdx}>
+                          {renderInlineTokens(itemTokens)}
+                          {isStreaming && isLastBlock && itemIdx === block.items.length - 1 && (
+                            <span className="animate-stream-cursor" />
+                          )}
+                        </li>
+                      ))}
+                    </ul>
+                  );
+                }
+                if (block.type === "ol") {
+                  return (
+                    <ol key={bIdx} className="list-decimal space-y-1 pl-5">
+                      {block.items.map((itemTokens, itemIdx) => (
+                        <li key={itemIdx}>
+                          {renderInlineTokens(itemTokens)}
+                          {isStreaming && isLastBlock && itemIdx === block.items.length - 1 && (
+                            <span className="animate-stream-cursor" />
+                          )}
+                        </li>
+                      ))}
+                    </ol>
+                  );
+                }
+                return (
+                  <p key={bIdx} className="m-0">
+                    {block.lines.map((lineTokens, lIdx) => (
+                      <span key={lIdx}>
+                        {lIdx > 0 && <br />}
+                        {renderInlineTokens(lineTokens)}
+                      </span>
+                    ))}
+                    {isStreaming && isLastBlock && <span className="animate-stream-cursor" />}
+                  </p>
+                );
+              });
+            })()}
           </div>
         ) : null}
 
@@ -703,7 +791,7 @@ function MessageBubbleInner({
                 setShowEmojiTray(false);
               }
             }}
-            className={`animate-emoji-tray z-50 flex items-center gap-0.5 rounded-full border border-her-border/15 bg-white/95 px-1.5 py-1 shadow-[0_4px_20px_rgba(0,0,0,0.08),0_0_0_0.5px_rgba(0,0,0,0.04)] backdrop-blur-sm dark:bg-her-bg/95 ${
+            className={`animate-emoji-tray z-50 flex items-center gap-0.5 rounded-full border border-her-border/20 bg-white/95 px-1.5 py-1 shadow-[0_4px_20px_rgba(0,0,0,0.08),0_0_0_0.5px_rgba(0,0,0,0.04)] backdrop-blur-sm ${
               isUser
                 ? "absolute -top-11 right-0 sm:static sm:mt-1 sm:self-end sm:mr-1"
                 : "absolute -top-11 left-0 sm:static sm:mt-1 sm:self-start sm:ml-1"
@@ -795,7 +883,7 @@ function MessageBubbleInner({
                   setShowEmojiTray(false);
                   onDelete!(message.id);
                 }}
-                className="flex h-8 min-w-[40px] items-center justify-center rounded-full px-2 text-[10px] tracking-[0.03em] text-her-text-muted/40 transition-all duration-150 active:scale-[0.85] hover:bg-red-50 hover:text-red-400 dark:hover:bg-red-900/20 sm:hidden"
+                className="flex h-8 min-w-[40px] items-center justify-center rounded-full px-2 text-[10px] tracking-[0.03em] text-her-text-muted/55 transition-all duration-150 active:scale-[0.85] hover:bg-red-50 hover:text-red-500 sm:hidden"
                 aria-label="Delete"
               >
                 del
@@ -864,7 +952,7 @@ function MessageBubbleInner({
                 setShowActionBar(false);
                 onDelete!(message.id);
               }}
-              className="flex h-7 items-center justify-center rounded-full px-2 text-[10px] tracking-[0.03em] text-her-text-muted/30 transition-all duration-200 hover:bg-red-50 hover:text-red-400 active:scale-[0.94] dark:hover:bg-red-900/20"
+              className="flex h-7 items-center justify-center rounded-full px-2 text-[10px] tracking-[0.03em] text-her-text-muted/50 transition-all duration-200 hover:bg-red-50 hover:text-red-500 active:scale-[0.94]"
               aria-label="Delete message"
             >
               del
@@ -931,12 +1019,12 @@ function MessageBubbleInner({
       {(message.edited_at || (showTimestamp && message.timestamp > 0)) && (
         <div className={`mt-1.5 flex items-center gap-1.5 ${isUser ? "mr-1.5 justify-end" : "ml-1.5 justify-start"}`}>
           {message.edited_at && !isEditing && (
-            <span className="text-[9px] tracking-[0.04em] text-her-text-muted/22">
+            <span className="text-[9.5px] tracking-[0.04em] text-her-text-muted/45">
               edited
             </span>
           )}
           {showTimestamp && message.timestamp > 0 && (
-            <span className="text-[10px] tracking-wide text-her-text-muted/30">
+            <span className="text-[10px] tracking-wide text-her-text-muted/50">
               {time}
             </span>
           )}

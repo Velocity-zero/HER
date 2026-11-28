@@ -18,8 +18,8 @@ export const CALL_VOICES: CallVoice[] = [
     id: "en-US-AvaMultilingualNeural",
     name: "Ava",
     label: "Ava (Neural)",
-    description: "Warm, intimate, breathy & emotionally expressive (HER)",
-    previewText: "Hey Theodore, I was just thinking about you.",
+    description: "Warm, intimate, breathy & emotionally expressive (Satya)",
+    previewText: "Hey, I was just thinking about you.",
   },
   {
     id: "en-US-EmmaMultilingualNeural",
@@ -128,6 +128,20 @@ export default function PhoneCallModal({
 
   const durationTimerRef = useRef<NodeJS.Timeout | null>(null);
   const previewAudioRef = useRef<HTMLAudioElement | null>(null);
+  const previewObjectUrlRef = useRef<string | null>(null);
+
+  const stopPreviewAudio = useCallback(() => {
+    if (previewAudioRef.current) {
+      previewAudioRef.current.pause();
+      previewAudioRef.current.currentTime = 0;
+      previewAudioRef.current = null;
+    }
+    if (previewObjectUrlRef.current) {
+      URL.revokeObjectURL(previewObjectUrlRef.current);
+      previewObjectUrlRef.current = null;
+    }
+    setPreviewingVoice(null);
+  }, []);
 
   // Manage call connection & timer lifecycle (mic start is owned by caller on user gesture)
   useEffect(() => {
@@ -160,11 +174,7 @@ export default function PhoneCallModal({
       }
       stopListening?.();
       stopVoice();
-      if (previewAudioRef.current) {
-        previewAudioRef.current.pause();
-        previewAudioRef.current = null;
-      }
-      setPreviewingVoice(null);
+      stopPreviewAudio();
       setShowVoiceSelect(false);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -250,69 +260,85 @@ export default function PhoneCallModal({
       unlockAudio?.();
       onChangeVoice(voiceId);
       setShowVoiceSelect(false);
-      if (previewAudioRef.current) {
-        previewAudioRef.current.pause();
-        previewAudioRef.current.currentTime = 0;
-        previewAudioRef.current = null;
-      }
-      setPreviewingVoice(null);
+      stopPreviewAudio();
     },
-    [onChangeVoice, unlockAudio]
+    [onChangeVoice, unlockAudio, stopPreviewAudio]
   );
 
   const handlePreviewVoice = useCallback(
-    (e: React.MouseEvent, voice: CallVoice) => {
+    async (e: React.MouseEvent, voice: CallVoice) => {
       e.stopPropagation();
       e.preventDefault();
       unlockAudio?.();
 
       // If already playing this voice, stop it
       if (previewingVoice === voice.id) {
-        if (previewAudioRef.current) {
-          previewAudioRef.current.pause();
-          previewAudioRef.current.currentTime = 0;
-          previewAudioRef.current = null;
-        }
-        setPreviewingVoice(null);
+        stopPreviewAudio();
         return;
       }
 
-      // Stop any previously playing preview
-      if (previewAudioRef.current) {
-        previewAudioRef.current.pause();
-        previewAudioRef.current.currentTime = 0;
-        previewAudioRef.current = null;
-      }
-
+      stopPreviewAudio();
       setPreviewingVoice(voice.id);
 
-      // Play pre-generated static preview MP3 synchronously inside user tap gesture
-      const voiceKey = voice.name.toLowerCase();
-      const audioUrl = `/audio/previews/${voiceKey}.mp3`;
-      const audio = new Audio(audioUrl);
-      previewAudioRef.current = audio;
+      const playAudioUrl = (url: string, isObjectUrl: boolean) => {
+        const audio = new Audio(url);
+        previewAudioRef.current = audio;
+        if (isObjectUrl) previewObjectUrlRef.current = url;
 
-      audio.onended = () => {
-        setPreviewingVoice((curr) => (curr === voice.id ? null : curr));
-        previewAudioRef.current = null;
-      };
-
-      audio.onerror = (err) => {
-        console.warn("[VoicePreview] Playback failed for", voiceKey, err);
-        setPreviewingVoice((curr) => (curr === voice.id ? null : curr));
-        previewAudioRef.current = null;
-      };
-
-      const playPromise = audio.play();
-      if (playPromise !== undefined) {
-        playPromise.catch((err) => {
-          console.warn("[VoicePreview] play() rejected:", err);
+        const finish = () => {
           setPreviewingVoice((curr) => (curr === voice.id ? null : curr));
-          previewAudioRef.current = null;
+          if (previewAudioRef.current === audio) previewAudioRef.current = null;
+          if (isObjectUrl && previewObjectUrlRef.current === url) {
+            URL.revokeObjectURL(url);
+            previewObjectUrlRef.current = null;
+          }
+        };
+
+        audio.onended = finish;
+        audio.onerror = finish;
+        const playPromise = audio.play();
+        if (playPromise !== undefined) {
+          playPromise.catch(finish);
+        }
+      };
+
+      // Synthesize live preview via /api/tts so preview text matches current persona (cached server-side)
+      try {
+        const res = await fetch("/api/tts", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text: voice.previewText, voice: voice.id }),
         });
+        if (res.ok) {
+          const blob = await res.blob();
+          if (blob.size > 0) {
+            const objUrl = URL.createObjectURL(blob);
+            playAudioUrl(objUrl, true);
+            return;
+          }
+        }
+      } catch {
+        // Fall back to static preview asset (non-Ava) or SpeechSynthesis
+      }
+
+      const voiceKey = voice.name.toLowerCase();
+      if (voiceKey !== "ava") {
+        playAudioUrl(`/audio/previews/${voiceKey}.mp3`, false);
+        return;
+      }
+
+      // Final fallback: browser SpeechSynthesis
+      if (typeof window !== "undefined" && "speechSynthesis" in window) {
+        const utter = new SpeechSynthesisUtterance(voice.previewText);
+        utter.onend = () => setPreviewingVoice((curr) => (curr === voice.id ? null : curr));
+        utter.onerror = () => setPreviewingVoice((curr) => (curr === voice.id ? null : curr));
+        window.speechSynthesis.cancel();
+        window.speechSynthesis.speak(utter);
+      } else {
+        setPreviewingVoice(null);
       }
     },
-    [previewingVoice, unlockAudio]
+    [previewingVoice, unlockAudio, stopPreviewAudio]
   );
 
   // Active voice display name
@@ -352,8 +378,8 @@ export default function PhoneCallModal({
         {/* Center: Contact Info & Call Status */}
         <div className="flex flex-col items-center text-center">
           <div className="flex items-center gap-2">
-            <h1 className="text-xl sm:text-2xl font-light tracking-[0.18em] uppercase text-white/95 font-serif">
-              Samantha
+            <h1 className="text-xl sm:text-2xl font-light tracking-[0.12em] text-white/95 font-serif">
+              Satyabhama
             </h1>
             <span className="flex h-2 w-2 rounded-full bg-[#E06D53] animate-pulse" />
           </div>
@@ -395,7 +421,7 @@ export default function PhoneCallModal({
               setShowVoiceSelect(true);
             }}
             className="flex items-center gap-1.5 rounded-full bg-white/10 border border-white/20 px-3 py-1.5 text-xs text-white hover:bg-white/15 active:scale-95 transition-all shadow-sm"
-            title="Switch Samantha's voice"
+            title="Switch Satya's voice"
           >
             <span className="text-[11px] font-medium tracking-wide">
               {currentVoiceObj.name}
@@ -412,12 +438,12 @@ export default function PhoneCallModal({
         {/* Permission Request Needed Notice */}
         {micPermission === "prompt" && (
           <div
-            className="mb-4 max-w-sm rounded-2xl bg-white/10 border border-white/15 p-4 text-center backdrop-blur-md animate-in fade-in"
+            className="mb-4 max-w-sm rounded-2xl bg-white/10 border border-white/15 p-4 text-center backdrop-blur-md animate-fade-in"
             onClick={(e) => e.stopPropagation()}
           >
             <p className="font-medium text-sm text-[#F0947D]">Microphone Access Needed</p>
             <p className="text-xs text-white/70 mt-1">
-              Tap below so Samantha can hear your voice on the call.
+              Tap below so Satya can hear your voice on the call.
             </p>
             <button
               type="button"
@@ -436,7 +462,7 @@ export default function PhoneCallModal({
         {/* Permission Blocked Notice */}
         {micPermission === "denied" && (
           <div
-            className="mb-4 max-w-sm rounded-2xl bg-rose-950/40 border border-rose-500/30 p-4 text-center text-xs text-rose-200 backdrop-blur-md animate-in fade-in"
+            className="mb-4 max-w-sm rounded-2xl bg-rose-950/40 border border-rose-500/30 p-4 text-center text-xs text-rose-200 backdrop-blur-md animate-fade-in"
             onClick={(e) => e.stopPropagation()}
           >
             <p className="font-semibold text-rose-200">Microphone Blocked</p>
@@ -652,18 +678,18 @@ export default function PhoneCallModal({
       {/* ── Responsive Mobile Voice Selector Drawer / Modal ── */}
       {showVoiceSelect && (
         <div
-          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/75 backdrop-blur-md animate-in fade-in duration-200"
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/75 backdrop-blur-md animate-fade-in"
           onClick={() => setShowVoiceSelect(false)}
         >
           <div
-            className="w-full sm:max-w-md max-h-[85vh] sm:max-h-[80vh] flex flex-col rounded-t-3xl sm:rounded-3xl bg-[#1C1411] border border-white/15 p-5 shadow-2xl animate-in slide-in-from-bottom duration-250"
+            className="w-full sm:max-w-md max-h-[85vh] sm:max-h-[80vh] flex flex-col rounded-t-3xl sm:rounded-3xl bg-[#1C1411] border border-white/15 p-5 shadow-2xl animate-slide-up"
             onClick={(e) => e.stopPropagation()}
           >
             {/* Drawer Header */}
             <div className="flex items-center justify-between pb-3 border-b border-white/10">
               <div>
                 <h2 className="text-base font-semibold text-white tracking-wide">
-                  Samantha&apos;s Voice
+                  Satya&apos;s Voice
                 </h2>
                 <p className="text-xs text-white/50 mt-0.5">
                   Tap any voice to select for the call

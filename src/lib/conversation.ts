@@ -55,6 +55,7 @@ export function buildPayload(
     responseModeInstruction: fullConfig.responseModeInstruction,
     antiRepetitionInstruction: fullConfig.antiRepetitionInstruction,
     userTimezone: fullConfig.userTimezone,
+    callMode: fullConfig.callMode,
   };
 
   return buildContext(messages, contextOptions);

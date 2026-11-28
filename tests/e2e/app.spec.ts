@@ -85,14 +85,14 @@ async function gotoChatReady(page: Page) {
   await expect(page.locator("header").getByRole("button", { name: "Sign in" })).toBeVisible();
 }
 
-test.describe("HER End-to-End Application Suite", () => {
-  test("1. Landing page renders and navigates cleanly to /chat", async ({ page }) => {
+test.describe("Satyabhama (HER) End-to-End Application Suite", () => {
+  test("1. Landing page renders Satyabhama identity and navigates cleanly to /chat", async ({ page }) => {
     const pageErrors: string[] = [];
     page.on("pageerror", (err) => pageErrors.push(err.message));
 
     await setupChatMocks(page);
     await page.goto("/", { waitUntil: "networkidle" });
-    await expect(page.getByRole("heading", { name: "HER" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Satyabhama" })).toBeVisible();
     const cta = page.getByRole("link", { name: /say something/i });
     await expect(cta).toBeVisible();
 
@@ -100,8 +100,12 @@ test.describe("HER End-to-End Application Suite", () => {
       page.waitForURL(/\/chat$/),
       cta.click(),
     ]);
-    await expect(page.locator("header").getByText("HER")).toBeVisible();
+    await expect(page.locator("header").getByText("Satya")).toBeVisible();
     await expect(page.getByPlaceholder("talk to me…")).toBeVisible();
+    // P1: Single call entry point (header only, no duplicate in composer)
+    await expect(page.getByRole("button", { name: /call satya/i })).toHaveCount(1);
+    // P1: No double greeting on fresh chat (EmptyState renders greeting without duplicate bubble)
+    await expect(page.locator('[id^="msg-"]')).toHaveCount(0);
     expect(pageErrors).toEqual([]);
   });
 
@@ -218,7 +222,7 @@ test.describe("HER End-to-End Application Suite", () => {
     // Hover again and click Reply -> quote bar opens above composer
     await herRow.hover();
     await herRow.getByRole("button", { name: "Reply to this message" }).click();
-    await expect(page.getByText("replying to her")).toBeVisible();
+    await expect(page.getByText("replying to satya")).toBeVisible();
 
     // Send a quoted reply
     await composer.fill("yeah it really was");
@@ -250,9 +254,10 @@ test.describe("HER End-to-End Application Suite", () => {
     await gotoChatReady(page);
 
     // Open call from header
-    await page.locator("header").getByRole("button", { name: /call/i }).click();
+    await page.locator("header").getByRole("button", { name: /call satya/i }).click();
 
-    // Modal visible, transitions from calling… -> connected with timer
+    // Modal visible with Satyabhama identity, transitions from calling… -> connected with timer
+    await expect(page.getByRole("heading", { name: "Satyabhama" })).toBeVisible();
     const hangupBtn = page.getByTitle("End phone call (Esc)");
     await expect(hangupBtn).toBeVisible();
     await expect(page.getByText("00:00").or(page.getByText("00:01"))).toBeVisible({ timeout: 3000 });
@@ -262,8 +267,9 @@ test.describe("HER End-to-End Application Suite", () => {
     await muteBtn.click();
     await expect(page.getByText("microphone muted · tap unmute below")).toBeVisible();
 
-    // Voice selector opens and lets user pick Jenny
+    // Voice selector opens with Satya's Voice and lets user pick Jenny
     await page.getByRole("button", { name: /^voice$/i }).click();
+    await expect(page.getByText("Satya's Voice")).toBeVisible();
     await expect(page.getByText("Jenny (Neural)")).toBeVisible();
     await page.getByText("Jenny (Neural)").click();
 
@@ -314,7 +320,7 @@ test.describe("HER End-to-End Application Suite", () => {
     // Submit a prompt
     const promptInput = page.locator("textarea").first();
     await promptInput.fill("warm sunset over ocean waves");
-    await page.getByRole("button", { name: "create with her" }).click();
+    await page.getByRole("button", { name: "create with satya" }).click();
 
     // Generated image + action buttons render in chat
     await expect(page.getByAltText("Generated image")).toBeVisible({ timeout: 5000 });
@@ -366,7 +372,8 @@ test.describe("HER End-to-End Application Suite", () => {
     const manifestRes = await request.get("/manifest.json");
     expect(manifestRes.status()).toBe(200);
     const manifest = await manifestRes.json();
-    expect(manifest.short_name).toBe("HER");
+    expect(manifest.short_name).toBe("Satya");
+    expect(manifest.theme_color).toBe("#F7F2EA");
     for (const icon of manifest.icons as { src: string }[]) {
       const iconRes = await request.get(icon.src);
       expect(iconRes.status(), `Icon ${icon.src} should return 200`).toBe(200);
@@ -403,5 +410,70 @@ test.describe("HER End-to-End Application Suite", () => {
     expect((await request.get("/api/cron/notify")).status()).toBe(401);
     expect((await request.get("/api/cron/nudge")).status()).toBe(401);
     expect((await request.get("/api/cron/integrity")).status()).toBe(401);
+  });
+
+  test("11. Markdown rendering (bold, italic, code, lists, safe links) and Stop Generating work cleanly", async ({ page }) => {
+    await setupChatMocks(page);
+
+    let callCount = 0;
+    await page.route(/\/api\/chat(\?|$)/, async (route) => {
+      callCount++;
+      if (callCount === 1) {
+        await route.fulfill({
+          status: 200,
+          contentType: "text/plain; charset=utf-8",
+          body: [
+            "Here is **bold**, *italic*, `code()`, [link](https://example.com), and [TODO] text.",
+            "",
+            "- first bullet",
+            "- second bullet",
+            "",
+            "```js",
+            "console.log('satya');",
+            "```",
+          ].join("\n"),
+        });
+      } else {
+        // Hold second request briefly so user can test typing while generating + Stop button
+        await new Promise((r) => setTimeout(r, 3500));
+        await route.fulfill({
+          status: 200,
+          contentType: "text/plain; charset=utf-8",
+          body: "late response",
+        });
+      }
+    });
+
+    await gotoChatReady(page);
+    const composer = page.getByPlaceholder("talk to me…");
+    await composer.fill("show me markdown");
+    await composer.press("Enter");
+
+    const assistantBubble = page.locator('[id^="msg-"]').filter({ hasText: "first bullet" });
+    await expect(assistantBubble.locator("strong")).toHaveText("bold");
+    await expect(assistantBubble.locator("em")).toHaveText("italic");
+    await expect(assistantBubble.locator("code", { hasText: "code()" })).toBeVisible();
+    await expect(assistantBubble.locator("pre code")).toContainText("console.log('satya');");
+    await expect(assistantBubble.locator("ul li")).toHaveCount(2);
+    await expect(assistantBubble.locator('a[href="https://example.com"]')).toHaveText("link");
+    await expect(assistantBubble).toContainText("[TODO]");
+
+    // Trigger second slow request -> composer stays editable & Stop generating button cancels it
+    await composer.fill("slow question");
+    await composer.press("Enter");
+
+    const stopBtn = page.getByRole("button", { name: "Stop generating" });
+    await expect(stopBtn).toBeVisible();
+
+    // User can keep typing their next draft while Satya is generating
+    const draftComposer = page.getByPlaceholder(/keep typing while satya replies/i);
+    await expect(draftComposer).toBeEnabled();
+    await draftComposer.fill("drafting next thought");
+    await expect(draftComposer).toHaveValue("drafting next thought");
+
+    // Click Stop generating -> cancels cleanly and reveals Send button for drafted text
+    await stopBtn.click();
+    await expect(stopBtn).toBeHidden();
+    await expect(page.getByRole("button", { name: "Send message" })).toBeVisible();
   });
 });

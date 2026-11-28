@@ -178,34 +178,25 @@ export async function synthesizeVoiceNoteAudio(
     const { cleanText, rate, pitch, volume } = processSpeechText(text);
     if (!cleanText) return null;
 
-    const { spawn } = await import("node:child_process");
-
-    const buffer = await new Promise<Buffer | null>((resolve) => {
-      const args = [
-        "-m", "edge_tts",
-        "-v", preferredVoice,
-        "--rate", rate,
-        "--pitch", pitch,
-        "--volume", volume,
-        "-t", cleanText,
-        "--no-progress",
-      ];
-      const proc = spawn("python", args, { stdio: ["ignore", "pipe", "pipe"] });
-      const chunks: Buffer[] = [];
-
-      proc.stdout.on("data", (chunk: Buffer) => chunks.push(chunk));
-      proc.on("error", () => resolve(null));
-      proc.on("close", (code) => {
-        if (code !== 0 || chunks.length === 0) {
-          resolve(null);
-        } else {
-          resolve(Buffer.concat(chunks));
-        }
-      });
+    const { Communicate } = await import("edge-tts-universal");
+    const communicate = new Communicate(cleanText, {
+      voice: preferredVoice,
+      rate,
+      pitch,
+      volume,
+      connectionTimeout: 12000,
     });
 
-    if (!buffer) return null;
+    const chunks: Buffer[] = [];
+    for await (const chunk of communicate.stream()) {
+      if (chunk.type === "audio" && chunk.data) {
+        chunks.push(Buffer.isBuffer(chunk.data) ? chunk.data : Buffer.from(chunk.data));
+      }
+    }
 
+    if (chunks.length === 0) return null;
+
+    const buffer = Buffer.concat(chunks);
     const base64 = buffer.toString("base64");
     const audioUrl = `data:audio/mpeg;base64,${base64}`;
     const wordCount = cleanText.split(/\s+/).filter(Boolean).length;

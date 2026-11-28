@@ -3,6 +3,7 @@ import { spawn } from "node:child_process";
 import path from "node:path";
 import fs from "node:fs/promises";
 import os from "node:os";
+import { validateApiRequest, checkBodySize } from "@/lib/api-auth";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -18,6 +19,12 @@ export const dynamic = "force-dynamic";
  */
 export async function POST(req: NextRequest) {
   try {
+    const auth = await validateApiRequest(req);
+    if (auth.error) return auth.error;
+
+    const sizeError = checkBodySize(req);
+    if (sizeError) return sizeError;
+
     let audioBuffer: Buffer;
     const contentType = req.headers.get("content-type") || "";
 
@@ -80,7 +87,15 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    // ── Engine 2: Local File-Backed Fallback Engine (Zero pipe deadlock) ──
+    // ── Engine 2: Local File-Backed Fallback Engine (dev/self-hosted only — Python not available on Vercel) ──
+    if (process.env.VERCEL === "1") {
+      return NextResponse.json({
+        transcript: "",
+        provider: "unavailable",
+        needsGroqKey: !groqApiKey,
+      });
+    }
+
     const isWav = audioBuffer.subarray(0, 4).toString("ascii") === "RIFF";
     const ext = isWav ? "wav" : "webm";
     const tempDir = os.tmpdir();

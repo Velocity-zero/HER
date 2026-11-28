@@ -327,7 +327,7 @@ export default function VoiceNotePlayer({
           </button>
 
           {showTranscript && (
-            <p className="mt-1.5 text-xs text-her-text/80 leading-relaxed italic animate-in fade-in">
+            <p className="mt-1.5 text-xs text-her-text/80 leading-relaxed italic animate-fade-in">
               “{transcript}”
             </p>
           )}

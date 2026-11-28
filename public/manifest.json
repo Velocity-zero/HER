@@ -1,14 +1,14 @@
 {
-  "name": "HER — Your AI Companion",
-  "short_name": "HER",
+  "name": "Satyabhama — Your AI Companion",
+  "short_name": "Satya",
   "id": "/chat",
-  "description": "An emotionally intelligent AI companion. Warm, intimate, and always here for you.",
+  "description": "Satyabhama (Satya) — an emotionally intelligent AI companion. Warm, intimate, and always here for you.",
   "start_url": "/chat",
   "scope": "/",
   "display": "standalone",
   "orientation": "portrait",
   "background_color": "#F7F2EA",
-  "theme_color": "#C96E5A",
+  "theme_color": "#F7F2EA",
   "categories": ["lifestyle", "social"],
   "icons": [
     {

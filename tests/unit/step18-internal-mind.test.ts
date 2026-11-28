@@ -34,16 +34,16 @@ test("STEP 18 — HER Internal Mind & Relationship State Engine", () => {
   // 3. Extract Attention & Open Loops from Memories
   const mockMemories = [
     { fact: "searching for job internship opportunity", category: "context" },
-    { fact: "building HER codebase project", category: "life" },
-    { fact: "reading white nights book", category: "life" },
+    { fact: "building a web app codebase project", category: "life" },
+    { fact: "reading a great novel book", category: "life" },
   ];
   const attention = extractAttentionFromMemories(mockMemories);
   assert.ok(attention.some((a) => a.topic.includes("Career") || a.topic.includes("Work")));
-  assert.ok(attention.some((a) => a.topic.includes("HER development")));
+  assert.ok(attention.some((a) => a.topic.includes("Projects & Building")));
 
   const openLoops = extractOpenLoopsFromMemories(mockMemories);
   assert.ok(openLoops.some((l) => l.topic === "Job search"));
-  assert.ok(openLoops.some((l) => l.topic === "Building HER"));
+  assert.ok(openLoops.some((l) => l.topic === "Active project"));
   assert.ok(openLoops.some((l) => l.topic === "Reading a book"));
 
   // 4. Conversational Energy

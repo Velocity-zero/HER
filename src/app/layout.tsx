@@ -1,5 +1,5 @@
 import type { Metadata } from "next";
-import { Inter } from "next/font/google";
+import { Inter, Newsreader } from "next/font/google";
 import RegisterSW from "@/components/RegisterSW";
 import AuthProvider from "@/components/AuthProvider";
 import "./globals.css";
@@ -9,10 +9,17 @@ const inter = Inter({
   variable: "--font-inter",
 });
 
+const newsreader = Newsreader({
+  subsets: ["latin"],
+  weight: ["300", "400", "500"],
+  style: ["normal", "italic"],
+  variable: "--font-newsreader",
+});
+
 export const metadata: Metadata = {
-  title: "HER — Your AI Companion",
+  title: "Satyabhama — Your AI Companion",
   description:
-    "An emotionally intelligent AI companion. Warm, intimate, and always here for you.",
+    "Satyabhama (Satya) — an emotionally intelligent AI companion. Warm, intimate, and always here for you.",
   manifest: "/manifest.json",
   icons: {
     icon: [
@@ -26,7 +33,7 @@ export const metadata: Metadata = {
   },
   appleWebApp: {
     capable: true,
-    title: "HER",
+    title: "Satya",
     statusBarStyle: "default",
   },
   other: {
@@ -46,7 +53,7 @@ export default function RootLayout({
         <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content" />
         <meta name="theme-color" content="#F7F2EA" />
       </head>
-      <body className={`${inter.variable} font-sans antialiased`} suppressHydrationWarning>
+      <body className={`${inter.variable} ${newsreader.variable} font-sans antialiased`} suppressHydrationWarning>
         <AuthProvider>
           <RegisterSW />
           {children}

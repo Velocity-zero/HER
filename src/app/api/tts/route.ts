@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { spawn } from "node:child_process";
+import { Communicate } from "edge-tts-universal";
 import { processSpeechText } from "@/lib/voice-styles";
+import { validateApiRequest, checkBodySize } from "@/lib/api-auth";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -126,15 +128,61 @@ function releaseTTSSlot(): void {
 }
 
 /**
- * Executes official edge-tts engine via child process streaming directly to buffer.
+ * Synthesizes speech natively in Node.js using edge-tts-universal (works on Vercel serverless
+ * and locally without spawning Python subprocesses).
  */
-async function runEdgeTTS(
+async function runEdgeTTSUniversal(
   text: string,
   voice: string,
   rate: string = "+0%",
   pitch: string = "+0Hz",
   volume: string = "+0%"
 ): Promise<Uint8Array | null> {
+  await acquireTTSSlot();
+  try {
+    const communicate = new Communicate(text, {
+      voice,
+      rate,
+      pitch,
+      volume,
+      connectionTimeout: 12000,
+    });
+
+    const chunks: Buffer[] = [];
+    const timeoutMs = 15000;
+    const synthPromise = (async () => {
+      for await (const chunk of communicate.stream()) {
+        if (chunk.type === "audio" && chunk.data) {
+          chunks.push(Buffer.isBuffer(chunk.data) ? chunk.data : Buffer.from(chunk.data));
+        }
+      }
+      return chunks.length > 0 ? new Uint8Array(Buffer.concat(chunks)) : null;
+    })();
+
+    const timeoutPromise = new Promise<null>((resolve) =>
+      setTimeout(() => resolve(null), timeoutMs)
+    );
+
+    return await Promise.race([synthPromise, timeoutPromise]);
+  } catch (err) {
+    console.warn("[TTS Universal] Synthesis error:", err);
+    return null;
+  } finally {
+    releaseTTSSlot();
+  }
+}
+
+/**
+ * Local-only fallback: executes Python edge_tts via child process.
+ */
+async function runPythonEdgeTTS(
+  text: string,
+  voice: string,
+  rate: string = "+0%",
+  pitch: string = "+0Hz",
+  volume: string = "+0%"
+): Promise<Uint8Array | null> {
+  if (process.env.VERCEL === "1") return null;
   await acquireTTSSlot();
   try {
     return await new Promise<Uint8Array | null>((resolve) => {
@@ -156,7 +204,7 @@ async function runEdgeTTS(
           proc.kill();
         } catch {}
         resolve(null);
-      }, 30000);
+      }, 20000);
 
       proc.stdout.on("data", (chunk: Buffer) => {
         chunks.push(chunk);
@@ -168,14 +216,14 @@ async function runEdgeTTS(
 
       proc.on("error", (err) => {
         clearTimeout(timer);
-        console.warn("[TTS Engine] Process spawn error:", err);
+        console.warn("[TTS Python] Process spawn error:", err);
         resolve(null);
       });
 
       proc.on("close", (code) => {
         clearTimeout(timer);
         if (code !== 0) {
-          console.warn("[TTS Engine] Process exited with code", code, errOutput);
+          console.warn("[TTS Python] Process exited with code", code, errOutput);
           resolve(null);
           return;
         }
@@ -192,6 +240,18 @@ async function runEdgeTTS(
   }
 }
 
+async function synthesizeSpeech(
+  text: string,
+  voice: string,
+  rate: string,
+  pitch: string,
+  volume: string
+): Promise<Uint8Array | null> {
+  const nativeAudio = await runEdgeTTSUniversal(text, voice, rate, pitch, volume);
+  if (nativeAudio && nativeAudio.byteLength > 0) return nativeAudio;
+  return runPythonEdgeTTS(text, voice, rate, pitch, volume);
+}
+
 /**
  * POST /api/tts
  * Body: { text: string, voice?: string, rate?: string, pitch?: string }
@@ -199,6 +259,12 @@ async function runEdgeTTS(
  */
 export async function POST(req: NextRequest) {
   try {
+    const auth = await validateApiRequest(req);
+    if (auth.error) return auth.error;
+
+    const sizeError = checkBodySize(req);
+    if (sizeError) return sizeError;
+
     const body = await req.json().catch(() => ({}));
     const rawText = body.text;
     const requestedVoice = body.voice || DEFAULT_VOICE;
@@ -245,45 +311,47 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    // 1. Try local persistent fast TTS server first if available
-    try {
-      const fastRes = await fetch("http://127.0.0.1:5055/tts", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          text: textToSynthesize,
-          voice,
-          rate,
-          pitch,
-          volume,
-        }),
-        signal: AbortSignal.timeout(20000),
-      });
+    // 1. Optional local persistent fast TTS server (dev only — never probe localhost on Vercel)
+    if (process.env.VERCEL !== "1" && process.env.NODE_ENV !== "production") {
+      try {
+        const fastRes = await fetch("http://127.0.0.1:5055/tts", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            text: textToSynthesize,
+            voice,
+            rate,
+            pitch,
+            volume,
+          }),
+          signal: AbortSignal.timeout(3000),
+        });
 
-      if (fastRes.ok) {
-        const ab = await fastRes.arrayBuffer();
-        if (ab.byteLength > 0) {
-          const u8 = new Uint8Array(ab);
-          addToCache(cacheKey, u8);
-          return new Response(u8 as unknown as BodyInit, {
-            status: 200,
-            headers: {
-              "Content-Type": "audio/mpeg",
-              "Cache-Control": "public, max-age=86400, stale-while-revalidate=604800",
-              "X-Audio-Cache": "FAST-SERVER",
-            },
-          });
+        if (fastRes.ok) {
+          const ab = await fastRes.arrayBuffer();
+          if (ab.byteLength > 0) {
+            const u8 = new Uint8Array(ab);
+            addToCache(cacheKey, u8);
+            return new Response(u8 as unknown as BodyInit, {
+              status: 200,
+              headers: {
+                "Content-Type": "audio/mpeg",
+                "Cache-Control": "public, max-age=86400, stale-while-revalidate=604800",
+                "X-Audio-Cache": "FAST-SERVER",
+              },
+            });
+          }
         }
+      } catch {
+        // Persistent server unavailable, proceed to native Node edge-tts-universal
       }
-    } catch {
-      // Persistent server unavailable, fall back to direct spawn
     }
 
-    // 2. Synthesize using primary voice via child process
-    let audioBuffer = await runEdgeTTS(textToSynthesize, voice, rate, pitch, volume);
+    // 2. Synthesize natively via edge-tts-universal (with local Python fallback)
+    let audioBuffer = await synthesizeSpeech(textToSynthesize, voice, rate, pitch, volume);
     if (!audioBuffer && voice !== FALLBACK_VOICE) {
       console.warn(`[TTS] Primary voice (${voice}) failed, trying fallback (${FALLBACK_VOICE})`);
-      audioBuffer = await runEdgeTTS(textToSynthesize, FALLBACK_VOICE, rate, pitch, volume);
+      audioBuffer = await synthesizeSpeech(textToSynthesize, FALLBACK_VOICE, rate, pitch, volume);
     }
 
     if (!audioBuffer || audioBuffer.byteLength === 0) {

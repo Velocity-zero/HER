@@ -36,16 +36,18 @@ import { buildPresencePrompt } from "../presence";
 
 // ── Public Exports ─────────────────────────────────────────
 
-export const HER_NAME = "HER";
+export const COMPANION_FULL_NAME = "Satyabhama";
+export const COMPANION_SHORT_NAME = "Satya";
+export const HER_NAME = COMPANION_SHORT_NAME;
 
 /** Greetings for brand new users (rapport 0) */
 export const NEW_USER_GREETINGS = [
   "hey! i don't think we've met.",
   "oh hi. you're new here, right?",
-  "hey. first time? cool, i'm HER.",
+  "hey. first time? cool, i'm satya.",
   "hi there. what's your name?",
   "hey! so what brings you here?",
-  "hi. i'm HER. what should i call you?",
+  "hi. i'm satyabhama — you can call me satya. what should i call you?",
 ];
 
 /** Greetings for returning users (rapport 1+) */
@@ -101,6 +103,10 @@ interface PromptOptions {
   internalMindContext?: string;
   /** Step 19 Conversational Presence & Emergent Dialogue prompt block */
   presenceContext?: string;
+  /** Live recent conversation messages for accurate internal mind emotion/momentum tracking */
+  recentMessages?: { role: string; content: string }[];
+  /** True when user is on a live phone call — optimizes replies for spoken cadence */
+  callMode?: boolean;
 }
 
 /**
@@ -137,7 +143,11 @@ export function buildSystemPrompt(options: PromptOptions = {}): string {
   const mindPrompt =
     options.internalMindContext ??
     buildInternalMindPrompt(
-      computeInternalMindState([], options.rapportLevel ?? 0, options.memoryContext)
+      computeInternalMindState(
+        options.recentMessages ?? [],
+        options.rapportLevel ?? 0,
+        options.memoryContext
+      )
     );
   layers.push(mindPrompt);
 
@@ -172,6 +182,17 @@ export function buildSystemPrompt(options: PromptOptions = {}): string {
   const modeOverlay = options.mode ? MODE_OVERLAYS[options.mode] : "";
   if (modeOverlay) {
     layers.push(modeOverlay);
+  }
+
+  // Live Phone Call overlay — keep spoken responses crisp, natural, and markdown-free
+  if (options.callMode) {
+    layers.push(
+      `LIVE PHONE CALL MODE (ACTIVE RIGHT NOW):
+- You are on a real-time voice call. Everything you output is spoken out loud immediately.
+- Keep replies crisp and natural: 1–2 short spoken sentences (under ~35 words unless they ask for a detailed explanation).
+- NEVER output markdown, bullet points, code blocks, URLs, emojis, or stage directions (*laughs*, [whispering]).
+- Use natural spoken rhythm and contractions so it flows effortlessly in audio.`
+    );
   }
 
   // Personality stability anchor (Step 21 Part G) — always last
