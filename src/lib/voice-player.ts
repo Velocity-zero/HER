@@ -1,64 +1,51 @@
 /**
- * VoicePlayer — Web Audio API gapless streaming voice synthesizer & player.
+ * VoicePlayer — Gapless Web Audio API streaming voice synthesizer & player.
  *
- * Pipelines sentence audio synthesis:
- * - Fetches sentences sequentially or in parallel from /api/tts
- * - Decodes into Web Audio AudioBuffers
- * - Plays consecutively with zero latency gap between sentences
- * - Provides real-time frequency analysis for audio-reactive visualizers
- * - Supports instantaneous interruption (aborting fetches & stopping playback)
- * - Automatic fallback to browser SpeechSynthesis if network fails
+ * - Talks directly to /api/tts (no provider indirection overhead)
+ * - Streams first live audio/mpeg sentence progressively on chunk 1 via MediaSource
+ * - Eagerly prefetches & decodes queued sentences (N+1, N+2...) in parallel while N plays
+ * - Schedules consecutive decoded AudioBuffers sample-accurately (0ms inter-sentence gap)
+ * - Exposes multi-band frequency energy (low/mid/high/overall) for AudioAura
+ * - Instantaneous barge-in cancellation via monotonic sessionId + AbortController
  */
 
-import { ttsManager } from "./tts";
+import { SATYA_VOICE, cleanTextForSpeech } from "./voice-styles";
+
+export interface AudioFrequencyBands {
+  low: number;
+  mid: number;
+  high: number;
+  overall: number;
+}
 
 export interface VoicePlayerOptions {
-  voice?: string;
   rate?: string;
   pitch?: string;
-  mode?: string;
   onSentenceStart?: (sentence: string) => void;
   onSentenceEnd?: (sentence: string) => void;
   onPlaybackEnd?: () => void;
   onBusyStateChange?: (isBusy: boolean) => void;
-  onError?: (error: Error) => void;
+  onError?: (message: string) => void;
 }
 
 interface QueuedItem {
   id: string;
-  /** Clean text for live captions and browser SpeechSynthesis fallback */
+  /** Clean text for live captions and fallback */
   text: string;
-  /** Raw text with prosody/paralinguistic tags preserved for /api/tts */
+  /** Raw text with any prosody cues preserved for /api/tts */
   ttsText: string;
-  /** Progressive HTTP Response promise for real-time MP3 streaming (~700ms TTFB) */
+  /** Progressive HTTP Response promise (used for sentence #1 live MSE streaming) */
   streamResponsePromise?: Promise<Response | null>;
-  bufferPromise?: Promise<AudioBuffer | null>;
-  buffer?: AudioBuffer | null;
-}
-
-function cleanSentence(raw: string): string {
-  if (!raw) return "";
-  let text = raw;
-  // Convert laughter / sighs to natural conversational sounds
-  text = text.replace(/(?:\*|\[|\()\s*(?:laughs|chuckles|giggles|laughter|laughing)\s*(?:\*|\]|\))/gi, " haha ");
-  text = text.replace(/(?:\*|\[|\()\s*(?:sighs|sighing|sigh)\s*(?:\*|\]|\))/gi, " ahh... ");
-  text = text.replace(/(?:\*|\[|\()\s*(?:clears throat|throat clearing)\s*(?:\*|\]|\))/gi, " ahem... ");
-  text = text.replace(/(?:\*|\[|\()\s*(?:yawns|yawning)\s*(?:\*|\]|\))/gi, " ");
-  // Strip any remaining asterisk action tags (*smiles*, *pauses*, *looks at you*)
-  text = text.replace(/\*[^*]+\*/g, " ");
-  // Strip bracketed emotion tags ([whispering], [calm], [warmly])
-  text = text.replace(/\[[^\]]+\]/g, " ");
-  // Strip parenthetical stage directions
-  text = text.replace(/\([^)]+\)/g, " ");
-  // Strip markdown formatting characters
-  text = text.replace(/[*_#`~>]/g, " ");
-  return text.replace(/\s+/g, " ").trim();
+  /** Parallel background fetch+decode promise (eliminates inter-sentence decode gaps) */
+  decodedBufferPromise?: Promise<AudioBuffer | null>;
+  /** True when sentence should prefer progressive chunk-1 MSE streaming */
+  preferProgressiveStream: boolean;
 }
 
 export class VoicePlayer {
   private audioCtx: AudioContext | null = null;
   private analyser: AnalyserNode | null = null;
-  private currentSource: AudioBufferSourceNode | null = null;
+  private activeSources: Set<AudioBufferSourceNode> = new Set();
   private activeAudioEl: HTMLAudioElement | null = null;
   private activeObjectUrl: string | null = null;
   private queue: QueuedItem[] = [];
@@ -68,6 +55,8 @@ export class VoicePlayer {
   private frequencyDataArray: Uint8Array<ArrayBuffer> | null = null;
   /** Monotonic playback session token — invalidates stale async callbacks immediately on stop() */
   private sessionId = 0;
+  /** Sample-accurate AudioContext clock cursor for 0ms gapless buffer transitions */
+  private scheduledEndTime = 0;
 
   constructor(options: VoicePlayerOptions = {}) {
     this.options = options;
@@ -79,11 +68,13 @@ export class VoicePlayer {
 
   public initAudioContext(): AudioContext {
     if (!this.audioCtx || this.audioCtx.state === "closed") {
-      const AudioCtxClass = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      const AudioCtxClass =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       this.audioCtx = new AudioCtxClass();
       this.analyser = this.audioCtx.createAnalyser();
-      this.analyser.fftSize = 64;
-      this.analyser.smoothingTimeConstant = 0.8;
+      this.analyser.fftSize = 128;
+      this.analyser.smoothingTimeConstant = 0.78;
       this.analyser.connect(this.audioCtx.destination);
       this.frequencyDataArray = new Uint8Array(this.analyser.frequencyBinCount);
     }
@@ -94,8 +85,8 @@ export class VoicePlayer {
   }
 
   /**
-   * Explicitly unlock/resume AudioContext on a user click/gesture.
-   * Plays a 1-sample silent buffer to force mobile browser audio pipeline permanently open.
+   * Explicitly unlock/resume AudioContext on a user gesture.
+   * Plays a 1-sample silent buffer to keep mobile browser audio unlocked.
    */
   public async unlockAudio(): Promise<void> {
     const ctx = this.initAudioContext();
@@ -109,16 +100,24 @@ export class VoicePlayer {
       source.connect(ctx.destination);
       source.start(0);
     } catch {}
-    await ttsManager.unlockAudio().catch(() => {});
   }
 
   /**
-   * Queue a sentence for playback and begin prefetching its audio in the background.
-   * Preserves raw prosody tags (e.g. [whispering], [excited]) when calling /api/tts
-   * while displaying clean captions.
+   * Pre-warms server-side Edge Neural TTS WebSocket pool on call start (fire-and-forget).
+   */
+  public warmup(): void {
+    if (typeof window === "undefined") return;
+    fetch("/api/tts?warmup=1", { method: "GET", cache: "no-store" }).catch(() => {});
+  }
+
+  /**
+   * Queue a sentence for playback.
+   * - If nothing is playing yet (first sentence of a turn), fire streaming fetch for instant chunk-1 MSE.
+   * - If audio is already playing/queued (sentences #2+), eagerly fetch AND decode into an AudioBuffer
+   *   in parallel in the background so playback transitions with 0ms gap.
    */
   public enqueue(sentence: string): void {
-    const displayText = cleanSentence(sentence);
+    const displayText = cleanTextForSpeech(sentence);
     if (!displayText) return;
     const ttsText = sentence.trim();
 
@@ -128,32 +127,21 @@ export class VoicePlayer {
 
     this.options.onBusyStateChange?.(true);
 
+    const mySession = this.sessionId;
+    const isFirstInBurst = !this.isPlaying && this.queue.length === 0;
+    const signal = this.abortController.signal;
+
     const item: QueuedItem = {
       id: Math.random().toString(36).substring(2, 9),
       text: displayText,
       ttsText,
+      preferProgressiveStream: isFirstInBurst,
     };
 
-    const mySession = this.sessionId;
-    const useProgressiveCloud =
-      typeof window !== "undefined" &&
-      ttsManager.getActiveProvider().id === "edge-neural";
-
-    if (useProgressiveCloud) {
-      // Fire POST /api/tts immediately so MP3 chunks begin streaming right away
-      item.streamResponsePromise = this.fetchTTSStream(
-        ttsText,
-        this.abortController.signal,
-        mySession
-      );
+    if (isFirstInBurst) {
+      item.streamResponsePromise = this.fetchTTSStream(ttsText, signal, mySession);
     } else {
-      // Custom/mock provider path via decoupled TTSManager
-      item.bufferPromise = this.fetchAndDecodeAudio(
-        ttsText,
-        this.abortController.signal,
-        0,
-        mySession
-      );
+      item.decodedBufferPromise = this.fetchAndDecodeAudio(ttsText, signal, mySession);
     }
 
     this.queue.push(item);
@@ -163,10 +151,6 @@ export class VoicePlayer {
     }
   }
 
-  /**
-   * Fires POST /api/tts and resolves as soon as HTTP headers arrive (~500–800ms TTFB),
-   * without waiting for the entire MP3 clip to finish synthesizing.
-   */
   private async fetchTTSStream(
     text: string,
     signal: AbortSignal,
@@ -179,28 +163,67 @@ export class VoicePlayer {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           text,
-          voice: this.options.voice || "en-US-AvaMultilingualNeural",
+          voice: SATYA_VOICE,
           rate: this.options.rate || "+0%",
           pitch: this.options.pitch || "+0Hz",
-          ...(this.options.mode ? { mode: this.options.mode } : {}),
         }),
         signal,
       });
-      if (!res.ok || signal.aborted || mySession !== this.sessionId) return null;
+      if (!res.ok || signal.aborted || mySession !== this.sessionId) {
+        if (!signal.aborted && mySession === this.sessionId && !res.ok) {
+          this.options.onError?.("Voice synthesis hiccuped — using fallback.");
+        }
+        return null;
+      }
       return res;
     } catch (err: unknown) {
       if ((err as Error)?.name === "AbortError" || signal.aborted || mySession !== this.sessionId) {
         return null;
       }
       console.warn("[VoicePlayer] Stream fetch error:", err);
+      this.options.onError?.("Voice connection hiccuped — using fallback.");
+      return null;
+    }
+  }
+
+  private async fetchAndDecodeAudio(
+    text: string,
+    signal: AbortSignal,
+    mySession: number,
+    retryCount = 0
+  ): Promise<AudioBuffer | null> {
+    try {
+      const res = await this.fetchTTSStream(text, signal, mySession);
+      if (!res || signal.aborted || mySession !== this.sessionId) return null;
+
+      const arrayBuffer = await res.arrayBuffer();
+      if (signal.aborted || mySession !== this.sessionId) return null;
+      if (!arrayBuffer || arrayBuffer.byteLength === 0) return null;
+
+      const ctx = this.initAudioContext();
+      if (ctx.state === "suspended") {
+        await ctx.resume().catch(() => {});
+      }
+      if (signal.aborted || mySession !== this.sessionId) return null;
+
+      const audioBuffer = await ctx.decodeAudioData(arrayBuffer.slice(0));
+      return mySession === this.sessionId ? audioBuffer : null;
+    } catch (err: unknown) {
+      if ((err as Error)?.name === "AbortError" || signal.aborted || mySession !== this.sessionId) {
+        return null;
+      }
+      if (retryCount < 1 && !signal.aborted && mySession === this.sessionId) {
+        await new Promise((r) => setTimeout(r, 150));
+        return this.fetchAndDecodeAudio(text, signal, mySession, retryCount + 1);
+      }
+      console.warn("[VoicePlayer] Background decode error:", err);
       return null;
     }
   }
 
   /**
    * Plays a progressive audio/mpeg ReadableStream via MediaSource (Chrome/Edge/Android)
-   * so audio begins playing on the very first chunk (~700ms) while remaining audio streams in.
-   * Returns true if playback started/finished cleanly, or false to fall back to AudioBuffer.
+   * so chunk 1 starts playing immediately while remaining chunks arrive.
    */
   private async playProgressiveMediaSource(
     firstChunk: Uint8Array,
@@ -231,14 +254,13 @@ export class VoicePlayer {
     this.activeAudioEl = audio;
     this.activeObjectUrl = objectUrl;
 
-    // Route through Web Audio AnalyserNode so the Phone Call AudioAura pulses live
     try {
       if (this.analyser) {
         const mediaSrcNode = ctx.createMediaElementSource(audio);
         mediaSrcNode.connect(this.analyser);
       }
     } catch {
-      // Fallback: audio still plays directly to speakers
+      // Fallback: plays directly to speakers
     }
 
     let startedCaption = false;
@@ -328,7 +350,6 @@ export class VoicePlayer {
             });
 
           try {
-            // Append first MP3 chunk and start playback IMMEDIATELY (~700ms!)
             await appendChunk(firstChunk);
             if (mySession !== this.sessionId || signal?.aborted) {
               finish(true);
@@ -338,12 +359,10 @@ export class VoicePlayer {
             const playPromise = audio.play();
             if (playPromise) {
               playPromise.catch(() => {
-                // Autoplay blocked or aborted
                 if (mySession !== this.sessionId) finish(true);
               });
             }
 
-            // Continue streaming remaining MP3 chunks seamlessly into SourceBuffer
             while (mySession === this.sessionId && !signal?.aborted) {
               const { done, value } = await reader.read();
               if (done) break;
@@ -367,74 +386,23 @@ export class VoicePlayer {
   }
 
   /**
-   * Fetches audio buffer from TTSManager and decodes via Web Audio API.
-   * Automatically retries once on transient network drops.
-   */
-  private async fetchAndDecodeAudio(
-    text: string,
-    signal: AbortSignal,
-    retryCount = 0,
-    mySession = this.sessionId
-  ): Promise<AudioBuffer | null> {
-    try {
-      if (signal.aborted || mySession !== this.sessionId) return null;
-
-      const arrayBuffer = await ttsManager.synthesize(
-        text,
-        {
-          voice: this.options.voice || "en-US-AvaMultilingualNeural",
-          rate: this.options.rate || "+0%",
-          pitch: this.options.pitch || "+0Hz",
-          mode: this.options.mode,
-        },
-        signal
-      );
-
-      if (signal.aborted || mySession !== this.sessionId) return null;
-
-      if (!arrayBuffer || arrayBuffer.byteLength === 0) {
-        throw new Error("No audio returned from TTS engine");
-      }
-
-      const ctx = this.initAudioContext();
-      if (ctx.state === "suspended") {
-        await ctx.resume().catch(() => {});
-      }
-      if (signal.aborted || mySession !== this.sessionId) return null;
-
-      // Use slice to avoid detaching buffer issues on WebKit
-      const audioBuffer = await ctx.decodeAudioData(arrayBuffer.slice(0));
-      return mySession === this.sessionId ? audioBuffer : null;
-    } catch (err: unknown) {
-      if ((err as Error)?.name === "AbortError" || signal.aborted || mySession !== this.sessionId) {
-        return null;
-      }
-      if (retryCount < 1 && !signal.aborted && mySession === this.sessionId) {
-        await new Promise((r) => setTimeout(r, 200));
-        return this.fetchAndDecodeAudio(text, signal, retryCount + 1, mySession);
-      }
-      console.warn("[VoicePlayer] TTS synthesis error:", err);
-      return null;
-    }
-  }
-
-  /**
-   * Main player loop processing the queue item by item.
+   * Main queue runner.
+   * For consecutive decoded AudioBuffers, schedules the next buffer sample-accurately
+   * at `scheduledEndTime` so there is zero silent gap between sentences.
    */
   private async processQueue(mySession: number): Promise<void> {
     if (this.isPlaying || this.queue.length === 0 || mySession !== this.sessionId) return;
     this.isPlaying = true;
+    this.scheduledEndTime = 0;
 
     while (this.queue.length > 0 && mySession === this.sessionId) {
       const current = this.queue[0];
       if (!current) break;
 
       try {
-        if (current.streamResponsePromise) {
+        if (current.preferProgressiveStream && current.streamResponsePromise) {
           const res = await current.streamResponsePromise;
-          if (mySession !== this.sessionId || this.abortController?.signal.aborted) {
-            break;
-          }
+          if (mySession !== this.sessionId || this.abortController?.signal.aborted) break;
 
           if (res && res.body) {
             const isCacheHit = res.headers.get("x-audio-cache") === "HIT";
@@ -447,8 +415,6 @@ export class VoicePlayer {
             }
 
             if (!firstRead.done && firstRead.value && firstRead.value.byteLength > 0) {
-              // Fast path for live MP3 streams: play progressively on chunk 1 via MediaSource.
-              // WAV responses (e.g. fast Groq Orpheus) decode directly via AudioContext.decodeAudioData.
               const contentType = (res.headers.get("content-type") || "").toLowerCase();
               const isMpegStream = contentType.includes("audio/mpeg") || contentType.includes("audio/mp3");
               const canStreamMSE =
@@ -471,9 +437,9 @@ export class VoicePlayer {
 
               if (playedProgressively) {
                 if (mySession !== this.sessionId) break;
+                this.scheduledEndTime = 0;
                 this.options.onSentenceEnd?.(current.text);
               } else {
-                // Collect full buffer (cache HIT or Safari) and play via Web Audio
                 const chunks: Uint8Array[] = [firstRead.value];
                 while (mySession === this.sessionId && !this.abortController?.signal.aborted) {
                   const next = await reader.read();
@@ -492,13 +458,11 @@ export class VoicePlayer {
                 if (ctx.state === "suspended") await ctx.resume().catch(() => {});
                 const audioBuffer = await ctx.decodeAudioData(merged.buffer.slice(0));
                 if (mySession !== this.sessionId) break;
-                this.options.onSentenceStart?.(current.text);
-                await this.playBuffer(audioBuffer, mySession);
+                await this.playBufferGapless(audioBuffer, current.text, mySession);
                 if (mySession !== this.sessionId) break;
                 this.options.onSentenceEnd?.(current.text);
               }
             } else if (mySession === this.sessionId && !this.abortController?.signal.aborted) {
-              // Empty audio body (e.g. headless test mock) -> graceful fallback
               this.options.onSentenceStart?.(current.text);
               await this.speakWithBrowserFallback(current.text, this.abortController?.signal);
               if (mySession !== this.sessionId) break;
@@ -511,23 +475,16 @@ export class VoicePlayer {
             this.options.onSentenceEnd?.(current.text);
           }
         } else {
-          let buffer = current.buffer;
-          if (!buffer && current.bufferPromise) {
-            buffer = await current.bufferPromise;
-            current.buffer = buffer;
-          }
-
-          if (mySession !== this.sessionId || this.abortController?.signal.aborted) {
-            break;
-          }
+          // Sentence #2+: already fetched & decoded in background while previous sentence played
+          const buffer = current.decodedBufferPromise ? await current.decodedBufferPromise : null;
+          if (mySession !== this.sessionId || this.abortController?.signal.aborted) break;
 
           if (buffer) {
-            this.options.onSentenceStart?.(current.text);
-            await this.playBuffer(buffer, mySession);
+            await this.playBufferGapless(buffer, current.text, mySession);
             if (mySession !== this.sessionId) break;
             this.options.onSentenceEnd?.(current.text);
           } else if (mySession === this.sessionId && !this.abortController?.signal.aborted) {
-            // Graceful browser SpeechSynthesis fallback when /api/tts is unavailable
+            this.scheduledEndTime = 0;
             this.options.onSentenceStart?.(current.text);
             await this.speakWithBrowserFallback(current.text, this.abortController?.signal);
             if (mySession !== this.sessionId) break;
@@ -539,14 +496,13 @@ export class VoicePlayer {
       }
 
       if (mySession !== this.sessionId) break;
-      // Remove finished item
       this.queue.shift();
     }
 
     if (mySession !== this.sessionId) return;
 
     this.isPlaying = false;
-    this.currentSource = null;
+    this.scheduledEndTime = 0;
 
     if (this.queue.length === 0) {
       this.options.onBusyStateChange?.(false);
@@ -555,9 +511,15 @@ export class VoicePlayer {
   }
 
   /**
-   * Plays a single Web Audio buffer to completion with watchdog protection.
+   * Sample-accurate gapless Web Audio playback with watchdog protection.
+   * Schedules at `Math.max(ctx.currentTime + 0.005, scheduledEndTime)` so consecutive
+   * decoded buffers chain seamlessly with 0ms silence gap.
    */
-  private async playBuffer(buffer: AudioBuffer, mySession: number): Promise<void> {
+  private async playBufferGapless(
+    buffer: AudioBuffer,
+    displayText: string,
+    mySession: number
+  ): Promise<void> {
     if (mySession !== this.sessionId) return;
     const ctx = this.initAudioContext();
     if (ctx.state === "suspended") {
@@ -571,24 +533,39 @@ export class VoicePlayer {
         return;
       }
 
+      const now = ctx.currentTime;
+      const startAt = Math.max(now + 0.005, this.scheduledEndTime);
+      const endAt = startAt + buffer.duration;
+      this.scheduledEndTime = endAt;
+
+      const delayUntilStartMs = Math.max(0, Math.round((startAt - now) * 1000));
+      let captionTimer: ReturnType<typeof setTimeout> | null = null;
+      if (delayUntilStartMs <= 12) {
+        this.options.onSentenceStart?.(displayText);
+      } else {
+        captionTimer = setTimeout(() => {
+          if (mySession === this.sessionId) {
+            this.options.onSentenceStart?.(displayText);
+          }
+        }, delayUntilStartMs);
+      }
+
       let isFinished = false;
       const finish = () => {
         if (isFinished) return;
         isFinished = true;
-        if (this.currentSource === source) {
-          this.currentSource = null;
-        }
+        if (captionTimer) clearTimeout(captionTimer);
+        this.activeSources.delete(source);
         resolve();
       };
 
-      // Watchdog timer: Guarantee queue never hangs if AudioContext suspended or audio ends late
-      const expectedDurationMs = Math.max(1000, Math.ceil(buffer.duration * 1000) + 700);
+      const expectedDurationMs = Math.max(1000, Math.ceil((endAt - now) * 1000) + 600);
       const watchdog = setTimeout(finish, expectedDurationMs);
 
       const source = ctx.createBufferSource();
       source.buffer = buffer;
       source.connect(this.analyser);
-      this.currentSource = source;
+      this.activeSources.add(source);
 
       source.onended = () => {
         clearTimeout(watchdog);
@@ -596,7 +573,7 @@ export class VoicePlayer {
       };
 
       try {
-        source.start(0);
+        source.start(startAt);
       } catch (err) {
         clearTimeout(watchdog);
         console.warn("[VoicePlayer] Source start failed:", err);
@@ -605,9 +582,6 @@ export class VoicePlayer {
     });
   }
 
-  /**
-   * Fallback speech synthesis via browser Web Speech API when server TTS fails or is offline.
-   */
   private speakWithBrowserFallback(text: string, signal?: AbortSignal): Promise<void> {
     if (
       typeof window === "undefined" ||
@@ -653,34 +627,42 @@ export class VoicePlayer {
     });
   }
 
-  /**
-   * Get current frequency data (0..255 per bin) for audio visualizer.
-   */
   public getFrequencyData(): Uint8Array | null {
     if (!this.analyser || !this.frequencyDataArray) return null;
     this.analyser.getByteFrequencyData(this.frequencyDataArray);
     return this.frequencyDataArray;
   }
 
-  /**
-   * Get normalized volume (0.0 to 1.0).
-   */
-  public getVolume(): number {
+  public getFrequencyBands(): AudioFrequencyBands {
     const data = this.getFrequencyData();
-    if (!data || data.length === 0) return 0;
-    let sum = 0;
-    for (let i = 0; i < data.length; i++) {
-      sum += data[i];
+    if (!data || data.length === 0) {
+      return { low: 0, mid: 0, high: 0, overall: 0 };
     }
-    const avg = sum / data.length;
-    return Math.min(1, avg / 128);
+    const n = data.length;
+    const lowEnd = Math.max(1, Math.floor(n * 0.22));
+    const midEnd = Math.max(lowEnd + 1, Math.floor(n * 0.62));
+    let lowSum = 0;
+    let midSum = 0;
+    let highSum = 0;
+    for (let i = 0; i < n; i++) {
+      if (i < lowEnd) lowSum += data[i];
+      else if (i < midEnd) midSum += data[i];
+      else highSum += data[i];
+    }
+    const low = Math.min(1, lowSum / (lowEnd * 140));
+    const mid = Math.min(1, midSum / ((midEnd - lowEnd) * 130));
+    const high = Math.min(1, highSum / (Math.max(1, n - midEnd) * 110));
+    const overall = Math.min(1, low * 0.4 + mid * 0.45 + high * 0.15);
+    return { low, mid, high, overall };
   }
 
-  /**
-   * Stop immediately: cuts off current audio, aborts active fetches, clears queue.
-   */
+  public getVolume(): number {
+    return this.getFrequencyBands().overall;
+  }
+
   public stop(): void {
     this.sessionId += 1;
+    this.scheduledEndTime = 0;
 
     if (this.abortController) {
       this.abortController.abort();
@@ -706,16 +688,14 @@ export class VoicePlayer {
       this.activeObjectUrl = null;
     }
 
-    if (this.currentSource) {
+    for (const src of this.activeSources) {
       try {
-        this.currentSource.onended = null;
-        this.currentSource.stop();
-        this.currentSource.disconnect();
-      } catch {
-        // Source may already have ended
-      }
-      this.currentSource = null;
+        src.onended = null;
+        src.stop();
+        src.disconnect();
+      } catch {}
     }
+    this.activeSources.clear();
 
     if (typeof window !== "undefined" && "speechSynthesis" in window) {
       window.speechSynthesis.cancel();

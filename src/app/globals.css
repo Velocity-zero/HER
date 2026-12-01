@@ -20,6 +20,17 @@
   --color-her-ai-bubble: #EDE4D8;
   --color-her-warm-shadow: rgba(180, 140, 110, 0.06);
   --color-her-composer: #F5EDE4;
+
+  /* Harmonized Nocturnal HER Call Tokens (derived from #2E2723, #F7F2EA, #DDD0C2, #C96E5A) */
+  --color-her-call-bg: #181311;
+  --color-her-call-surface: #241D1A;
+  --color-her-call-surface-hover: #2E2521;
+  --color-her-call-border: rgba(221, 208, 194, 0.14);
+  --color-her-call-ink: #F7F2EA;
+  --color-her-call-muted: #B6A69B;
+  --color-her-call-accent-glow: #E28B75;
+  --color-her-call-danger: #C84032;
+  --color-her-call-danger-hover: #B33528;
 }
 
 /* ── Base ─────────────────────────────────────────────────────── */
@@ -116,6 +127,36 @@ input[type="text"] {
     opacity: 1;
     transform: translateY(0);
   }
+}
+
+@keyframes callOverlayIn {
+  from {
+    opacity: 0;
+    transform: scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes captionCrossfade {
+  from {
+    opacity: 0;
+    transform: translateY(5px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-call-overlay {
+  animation: callOverlayIn 0.28s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.animate-caption-in {
+  animation: captionCrossfade 0.26s cubic-bezier(0.22, 1, 0.36, 1) forwards;
 }
 
 @keyframes messageSlideIn {

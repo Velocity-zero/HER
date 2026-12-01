@@ -404,11 +404,170 @@ export async function synthesizeEdgeTTSDirect(
   return null;
 }
 
+interface WarmSocketEntry {
+  ws: WebSocket;
+  createdAt: number;
+}
+
+const MAX_WARM_SOCKETS = 2;
+const WARM_SOCKET_TTL_MS = 35_000;
+const warmSocketPool: WarmSocketEntry[] = [];
+let pendingWarmOpens = 0;
+
+function sendSpeechConfig(ws: WebSocket): void {
+  const timestamp = new Date().toUTCString();
+  ws.send(
+    `X-Timestamp:${timestamp}\r\n` +
+      `Content-Type:application/json; charset=utf-8\r\n` +
+      `Path:speech.config\r\n\r\n` +
+      `{"context":{"synthesis":{"audio":{"metadataoptions":{"sentenceBoundaryEnabled":"false","wordBoundaryEnabled":"false"},"outputFormat":"audio-24khz-48kbitrate-mono-mp3"}}}}\r\n`
+  );
+}
+
+function sendSsmlFrame(
+  ws: WebSocket,
+  text: string,
+  voice: string,
+  rate: string,
+  pitch: string,
+  volume: string
+): void {
+  const timestamp = new Date().toUTCString();
+  const requestId = crypto.randomBytes(16).toString("hex");
+  const ssml = buildSsml(text, voice, rate, pitch, volume);
+  ws.send(
+    `X-RequestId:${requestId}\r\n` +
+      `Content-Type:application/ssml+xml\r\n` +
+      `X-Timestamp:${timestamp}Z\r\n` +
+      `Path:ssml\r\n\r\n` +
+      ssml
+  );
+}
+
+function createEdgeWebSocket(timeoutMs: number): WebSocket {
+  const connectionId = crypto.randomBytes(16).toString("hex");
+  const gec = generateSecMsGecV2();
+  const url = `${WSS_URL}&ConnectionId=${connectionId}&Sec-MS-GEC=${gec}&Sec-MS-GEC-Version=${SEC_MS_GEC_VERSION}`;
+  const muid = crypto.randomBytes(16).toString("hex").toUpperCase();
+
+  return new WebSocket(url, {
+    headers: {
+      Pragma: "no-cache",
+      "Cache-Control": "no-cache",
+      Origin: "chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold",
+      "User-Agent":
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36 Edg/143.0.0.0",
+      "Accept-Encoding": "gzip, deflate, br, zstd",
+      "Accept-Language": "en-US,en;q=0.9",
+      Cookie: `muid=${muid};`,
+    },
+    handshakeTimeout: Math.min(timeoutMs, 6000),
+  });
+}
+
+function pruneWarmPool(): void {
+  const now = Date.now();
+  for (let i = warmSocketPool.length - 1; i >= 0; i--) {
+    const entry = warmSocketPool[i];
+    if (entry.ws.readyState !== WebSocket.OPEN || now - entry.createdAt > WARM_SOCKET_TTL_MS) {
+      warmSocketPool.splice(i, 1);
+      try {
+        entry.ws.close();
+      } catch {}
+    }
+  }
+}
+
+function popWarmEdgeSocket(): WebSocket | null {
+  pruneWarmPool();
+  while (warmSocketPool.length > 0) {
+    const entry = warmSocketPool.shift()!;
+    if (entry.ws.readyState === WebSocket.OPEN) {
+      entry.ws.removeAllListeners("close");
+      entry.ws.removeAllListeners("error");
+      return entry.ws;
+    }
+    try {
+      entry.ws.close();
+    } catch {}
+  }
+  return null;
+}
+
+/**
+ * Pre-warms 1-2 Microsoft Edge TTS WebSocket connections (TLS + WS Upgrade + speech.config)
+ * so the first spoken sentence in a phone call skips ~200-400ms of cold handshake overhead.
+ */
+export function warmEdgeTTSPool(target = 1): void {
+  pruneWarmPool();
+  const desired = Math.min(MAX_WARM_SOCKETS, Math.max(1, target));
+  const deficit = desired - (warmSocketPool.length + pendingWarmOpens);
+  if (deficit <= 0) return;
+
+  for (let i = 0; i < deficit; i++) {
+    pendingWarmOpens++;
+    let settled = false;
+    const doneOpening = () => {
+      if (!settled) {
+        settled = true;
+        pendingWarmOpens = Math.max(0, pendingWarmOpens - 1);
+      }
+    };
+
+    try {
+      const ws = createEdgeWebSocket(5000);
+      ws.once("open", () => {
+        doneOpening();
+        try {
+          sendSpeechConfig(ws);
+          if (warmSocketPool.length >= MAX_WARM_SOCKETS) {
+            ws.close();
+            return;
+          }
+          const entry: WarmSocketEntry = { ws, createdAt: Date.now() };
+          warmSocketPool.push(entry);
+          const removeEntry = () => {
+            const idx = warmSocketPool.indexOf(entry);
+            if (idx >= 0) warmSocketPool.splice(idx, 1);
+          };
+          ws.once("close", removeEntry);
+          ws.once("error", removeEntry);
+        } catch {
+          try {
+            ws.close();
+          } catch {}
+        }
+      });
+      ws.once("unexpected-response", (_req, res) => {
+        doneOpening();
+        if (res.statusCode === 403 && res.headers.date) {
+          const serverSec = Date.parse(res.headers.date) / 1000;
+          if (!Number.isNaN(serverSec)) {
+            clockSkewSeconds += serverSec - (Date.now() / 1000 + clockSkewSeconds);
+          }
+        }
+        try {
+          ws.close();
+        } catch {}
+      });
+      ws.once("error", () => {
+        doneOpening();
+        try {
+          ws.close();
+        } catch {}
+      });
+      ws.once("close", doneOpening);
+    } catch {
+      doneOpening();
+    }
+  }
+}
+
 /**
  * Progressive streaming Microsoft Edge Neural TTS v2 generator.
- * Yields raw MP3 chunks the instant Microsoft sends them (~150-300ms after WS open)
- * instead of waiting for the entire clip to finish synthesizing.
- * Automatically retries once on a 403 clock-skew handshake before any chunk is emitted.
+ * Reuses a pre-warmed WebSocket when available (0ms handshake) and refills the pool
+ * immediately for the next sentence. Yields raw MP3 chunks the instant Microsoft sends them.
+ * Automatically retries once on a 403 clock-skew handshake or stale socket before chunk 1.
  */
 export async function* streamEdgeTTSDirect(
   text: string,
@@ -419,15 +578,17 @@ export async function* streamEdgeTTSDirect(
   timeoutMs = 18000
 ): AsyncGenerator<Uint8Array> {
   for (let attempt = 0; attempt < 2; attempt++) {
-    const connectionId = crypto.randomBytes(16).toString("hex");
-    const gec = generateSecMsGecV2();
-    const url = `${WSS_URL}&ConnectionId=${connectionId}&Sec-MS-GEC=${gec}&Sec-MS-GEC-Version=${SEC_MS_GEC_VERSION}`;
-    const muid = crypto.randomBytes(16).toString("hex").toUpperCase();
+    const warmWs = attempt === 0 ? popWarmEdgeSocket() : null;
+    const isPreWarmed = warmWs !== null;
+    const ws = warmWs ?? createEdgeWebSocket(timeoutMs);
+
+    // Proactively warm the next socket while this sentence synthesizes
+    warmEdgeTTSPool(1);
 
     const queue: Uint8Array[] = [];
     let notify: (() => void) | null = null;
     let done = false;
-    let retryWithSkew = false;
+    let retryAllowed = false;
     let emittedAny = false;
 
     const wake = () => {
@@ -435,20 +596,6 @@ export async function* streamEdgeTTSDirect(
       notify = null;
       fn?.();
     };
-
-    const ws = new WebSocket(url, {
-      headers: {
-        Pragma: "no-cache",
-        "Cache-Control": "no-cache",
-        Origin: "chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold",
-        "User-Agent":
-          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36 Edg/143.0.0.0",
-        "Accept-Encoding": "gzip, deflate, br, zstd",
-        "Accept-Language": "en-US,en;q=0.9",
-        Cookie: `muid=${muid};`,
-      },
-      handshakeTimeout: Math.min(timeoutMs, 6000),
-    });
 
     const closeAll = () => {
       done = true;
@@ -466,29 +613,10 @@ export async function* streamEdgeTTSDirect(
         const serverSec = Date.parse(res.headers.date) / 1000;
         if (!Number.isNaN(serverSec)) {
           clockSkewSeconds += serverSec - (Date.now() / 1000 + clockSkewSeconds);
-          retryWithSkew = true;
+          retryAllowed = true;
         }
       }
       closeAll();
-    });
-
-    ws.on("open", () => {
-      const timestamp = new Date().toUTCString();
-      ws.send(
-        `X-Timestamp:${timestamp}\r\n` +
-          `Content-Type:application/json; charset=utf-8\r\n` +
-          `Path:speech.config\r\n\r\n` +
-          `{"context":{"synthesis":{"audio":{"metadataoptions":{"sentenceBoundaryEnabled":"false","wordBoundaryEnabled":"false"},"outputFormat":"audio-24khz-48kbitrate-mono-mp3"}}}}\r\n`
-      );
-      const requestId = crypto.randomBytes(16).toString("hex");
-      const ssml = buildSsml(text, voice, rate, pitch, volume);
-      ws.send(
-        `X-RequestId:${requestId}\r\n` +
-          `Content-Type:application/ssml+xml\r\n` +
-          `X-Timestamp:${timestamp}Z\r\n` +
-          `Path:ssml\r\n\r\n` +
-          ssml
-      );
     });
 
     ws.on("message", (raw: Buffer | ArrayBuffer | Buffer[], isBinary: boolean) => {
@@ -500,7 +628,6 @@ export async function* streamEdgeTTSDirect(
         if (headerText.includes("Path:audio")) {
           const payload = buf.subarray(2 + headerLen);
           if (payload.length > 0) {
-            // Copy into an independent Uint8Array so slices stay valid after buffer reuse
             queue.push(new Uint8Array(payload));
             wake();
           }
@@ -513,8 +640,36 @@ export async function* streamEdgeTTSDirect(
       }
     });
 
-    ws.on("error", closeAll);
-    ws.on("close", closeAll);
+    ws.on("error", () => {
+      if (isPreWarmed && !emittedAny && attempt === 0) {
+        retryAllowed = true;
+      }
+      closeAll();
+    });
+    ws.on("close", () => {
+      if (isPreWarmed && !emittedAny && attempt === 0) {
+        retryAllowed = true;
+      }
+      closeAll();
+    });
+
+    if (isPreWarmed) {
+      try {
+        sendSsmlFrame(ws, text, voice, rate, pitch, volume);
+      } catch {
+        retryAllowed = true;
+        closeAll();
+      }
+    } else {
+      ws.on("open", () => {
+        try {
+          sendSpeechConfig(ws);
+          sendSsmlFrame(ws, text, voice, rate, pitch, volume);
+        } catch {
+          closeAll();
+        }
+      });
+    }
 
     try {
       while (true) {
@@ -535,7 +690,7 @@ export async function* streamEdgeTTSDirect(
       } catch {}
     }
 
-    if (emittedAny || !retryWithSkew) {
+    if (emittedAny || !retryAllowed) {
       return;
     }
   }

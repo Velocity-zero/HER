@@ -6,7 +6,6 @@
 
 import { ModelMessage } from "../types";
 import { ChatProvider, ProviderHealthState, ProviderOptions, ExtendedAuditParams } from "./types";
-import { OpenCodeZenProvider } from "./OpenCodeZenProvider";
 import { NvidiaProvider } from "./NvidiaProvider";
 import { GroqProvider } from "./GroqProvider";
 import { logPipelineStage } from "../pipeline-logger";
@@ -49,8 +48,7 @@ export class LLMRouter {
   private healthState: Map<string, ProviderHealthState> = new Map();
 
   constructor() {
-    // Register default built-in providers
-    this.registerProvider(new OpenCodeZenProvider());
+    // Register default built-in providers (NVIDIA NIM + Groq LPU)
     this.registerProvider(new NvidiaProvider());
     this.registerProvider(new GroqProvider());
   }
@@ -96,42 +94,30 @@ export class LLMRouter {
       process.env.GROQ_API_KEY &&
       !process.env.GROQ_API_KEY.startsWith("your_")
     );
-    const hasOpenCodeKey = Boolean(
-      (process.env.OPENCODE_ZEN_API_KEY || process.env.OPENCODE_ZEN_KEY) &&
-      !process.env.OPENCODE_ZEN_API_KEY?.startsWith("your_")
-    );
 
     let primaryName = rawPrimary;
     // Live phone calls prioritize ultra-low-TTFT Groq (qwen3.8-27b ~250ms TTFT) when available
     if (options?.preferFastProvider && hasGroqKey && this.providers.has("groq")) {
       primaryName = "groq";
-    } else if (!primaryName) {
-      if (hasNvidiaKey && !hasOpenCodeKey) {
+    } else if (!primaryName || !this.providers.has(primaryName)) {
+      if (hasNvidiaKey && this.providers.has("nvidia")) {
         primaryName = "nvidia";
-      } else if (hasGroqKey && !hasOpenCodeKey && !hasNvidiaKey) {
+      } else if (hasGroqKey && this.providers.has("groq")) {
         primaryName = "groq";
       } else {
-        primaryName = "opencode";
+        primaryName = "nvidia";
       }
     }
 
     const primary = this.providers.get(primaryName) || this.providers.get("nvidia") || Array.from(this.providers.values())[0];
 
-    let fallbackName: string;
-    if (primary.providerName.toLowerCase() === "opencode") {
-      fallbackName = hasNvidiaKey ? "nvidia" : hasGroqKey ? "groq" : "nvidia";
-    } else if (primary.providerName.toLowerCase() === "nvidia") {
-      // Prefer Groq over OpenCode as fallback when GROQ_API_KEY is configured
-      fallbackName = hasGroqKey && this.providers.has("groq") ? "groq" : "opencode";
-    } else {
-      fallbackName = hasNvidiaKey ? "nvidia" : "opencode";
-    }
-    if (!this.providers.has(fallbackName) || fallbackName === primary.providerName.toLowerCase()) {
-      const candidates = Array.from(this.providers.keys()).filter((k) => k !== primary.providerName.toLowerCase());
-      fallbackName = candidates[0] || primary.providerName.toLowerCase();
-    }
+    const preferredFallback = primary.providerName.toLowerCase() === "nvidia" ? "groq" : "nvidia";
+    const fallbackName = this.providers.has(preferredFallback)
+      ? preferredFallback
+      : Array.from(this.providers.keys()).find((k) => k !== primary.providerName.toLowerCase()) ||
+        primary.providerName.toLowerCase();
 
-    const fallback = this.providers.get(fallbackName) || Array.from(this.providers.values())[0];
+    const fallback = this.providers.get(fallbackName) || primary;
 
     return { primary, fallback };
   }

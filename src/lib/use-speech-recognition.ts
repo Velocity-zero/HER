@@ -1,6 +1,8 @@
 "use client";
 
 import { useEffect, useRef, useState, useCallback } from "react";
+import type { MicVAD } from "@ricky0123/vad-web";
+import type { AudioFrequencyBands } from "./voice-player";
 
 export type MicPermissionState = "prompt" | "granted" | "denied" | "unsupported";
 
@@ -17,37 +19,38 @@ export interface VoiceEmotion {
 export interface UseSpeechRecognitionOptions {
   onFinalTranscript?: (text: string, emotion?: VoiceEmotion) => void;
   onSpeechStart?: () => void;
-  silenceTimeoutMs?: number; // default: 520ms
-  lang?: string;
-  /** Whether HER is currently speaking or streaming audio (mutes STT to prevent feedback) */
+  /** Trailing silence threshold for AudioWorklet fallback mode (default: 340ms) */
+  silenceTimeoutMs?: number;
+  /** True ONLY while Satya's audio is actively playing out of speakers (for echo-safe barge-in) */
   isPlaybackActive?: boolean;
 }
 
+const ZERO_BANDS: AudioFrequencyBands = { low: 0, mid: 0, high: 0, overall: 0 };
+
 /**
  * Encodes Float32Array PCM samples into standard 16-bit Mono WAV Blob.
- * 100% pure JavaScript, zero external dependencies.
  */
 function encodeWAV(samples: Float32Array, sampleRate: number): Blob {
   const buffer = new ArrayBuffer(44 + samples.length * 2);
   const view = new DataView(buffer);
 
-  function writeString(offset: number, str: string) {
+  const writeString = (offset: number, str: string) => {
     for (let i = 0; i < str.length; i++) {
       view.setUint8(offset + i, str.charCodeAt(i));
     }
-  }
+  };
 
   writeString(0, "RIFF");
   view.setUint32(4, 36 + samples.length * 2, true);
   writeString(8, "WAVE");
   writeString(12, "fmt ");
-  view.setUint32(16, 16, true); // Subchunk1Size (16 for PCM)
-  view.setUint16(20, 1, true); // AudioFormat (1 for PCM)
-  view.setUint16(22, 1, true); // NumChannels (1 for Mono)
-  view.setUint32(24, sampleRate, true); // SampleRate
-  view.setUint32(28, sampleRate * 2, true); // ByteRate
-  view.setUint16(32, 2, true); // BlockAlign
-  view.setUint16(34, 16, true); // BitsPerSample
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
   writeString(36, "data");
   view.setUint32(40, samples.length * 2, true);
 
@@ -60,9 +63,6 @@ function encodeWAV(samples: Float32Array, sampleRate: number): Blob {
   return new Blob([buffer], { type: "audio/wav" });
 }
 
-/**
- * Downsamples Float32Array from native AudioContext sampleRate (e.g. 48kHz) to 16kHz
- */
 function downsampleTo16k(samples: Float32Array, inputSampleRate: number): Float32Array {
   if (inputSampleRate === 16000) return samples;
   const ratio = inputSampleRate / 16000;
@@ -85,21 +85,28 @@ function downsampleTo16k(samples: Float32Array, inputSampleRate: number): Float3
   return result;
 }
 
+function getSttLanguageHint(): string | null {
+  if (typeof navigator === "undefined" || !navigator.language) return null;
+  const primary = navigator.language.split("-")[0]?.toLowerCase();
+  return primary && /^[a-z]{2}$/.test(primary) ? primary : null;
+}
+
 /**
- * useSpeechRecognition — Full-duplex silent microphone engine for Phone Call mode.
+ * useSpeechRecognition — Low-latency, off-main-thread voice capture engine for Phone Call Mode.
  *
- * Uses navigator.mediaDevices.getUserMedia + Web Audio API (zero webkitSpeechRecognition):
- * - ZERO Google Voice Search earcons/chimes on Android/Desktop
- * - Circular pre-roll buffer (preserves first syllables: "Hi", "Hey", "Satya")
- * - Real-time Voice Activity Detection (VAD) with adaptive noise-floor calibration
- * - High-speed transcription via /api/stt (Groq Whisper Turbo / resilient fallback)
- * - Acoustic echo protection & live barge-in interruption while Satya is speaking
- * - Real-time volume metrics for AudioAura visualizer
+ * Primary path (strictly lazy-loaded on call start):
+ *   - Silero VAD v5 (`@ricky0123/vad-web` + `onnxruntime-web`) running inside an AudioWorklet
+ *   - ~30ms frame evaluation, 320ms endpointing, noise-immune speech probability
+ *   - True lossless barge-in: preserves user's opening syllables when interrupting Satya
+ *
+ * Automatic fallback path:
+ *   - Custom 20ms `AudioWorkletNode` (`/vad/mic-worklet.js`, zero deprecated ScriptProcessorNode)
+ *   - Adaptive noise-floor + speech-band RMS hysteresis & rolling pre-roll buffer
  */
 export function useSpeechRecognition({
   onFinalTranscript,
   onSpeechStart,
-  silenceTimeoutMs = 520,
+  silenceTimeoutMs = 340,
   isPlaybackActive = false,
 }: UseSpeechRecognitionOptions = {}) {
   const [isListening, setIsListening] = useState(false);
@@ -110,25 +117,29 @@ export function useSpeechRecognition({
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const streamRef = useRef<MediaStream | null>(null);
-  const isStartingRef = useRef(false);
-  const stopRequestedDuringStartRef = useRef(false);
+  const sessionGenRef = useRef(0);
+  const startingGenRef = useRef<number | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const analyserRef = useRef<AnalyserNode | null>(null);
-  const processorRef = useRef<ScriptProcessorNode | null>(null);
+  const freqDataRef = useRef<Uint8Array<ArrayBuffer> | null>(null);
+  const workletNodeRef = useRef<AudioWorkletNode | null>(null);
+  const sileroVadRef = useRef<MicVAD | null>(null);
 
   const onFinalTranscriptRef = useRef(onFinalTranscript);
-  onFinalTranscriptRef.current = onFinalTranscript;
-
   const onSpeechStartRef = useRef(onSpeechStart);
-  onSpeechStartRef.current = onSpeechStart;
-
   const silenceTimeoutMsRef = useRef(silenceTimeoutMs);
-  silenceTimeoutMsRef.current = silenceTimeoutMs;
+  useEffect(() => {
+    onFinalTranscriptRef.current = onFinalTranscript;
+    onSpeechStartRef.current = onSpeechStart;
+    silenceTimeoutMsRef.current = silenceTimeoutMs;
+  }, [onFinalTranscript, onSpeechStart, silenceTimeoutMs]);
 
   const isPlaybackActiveRef = useRef(isPlaybackActive);
-  const isGracePeriodRef = useRef(false);
+  const playbackStartTimeRef = useRef<number>(0);
+  const bargeInStreakRef = useRef<number>(0);
+  const bargeInTriggeredRef = useRef<boolean>(false);
 
-  // Audio buffering & VAD refs
+  // Rolling pre-roll & utterance state (shared across Silero live-submit & AudioWorklet fallback)
   const preRollSlicesRef = useRef<Float32Array[]>([]);
   const utteranceSlicesRef = useRef<Float32Array[]>([]);
   const isSpeakingRef = useRef(false);
@@ -137,27 +148,18 @@ export function useSpeechRecognition({
   const currentVolumeRef = useRef(0);
   const isTranscribingRef = useRef(false);
   const noiseFloorRef = useRef(0.008);
-
-  // Manage playback active state and acoustic echo grace period
-  const playbackStartTimeRef = useRef<number>(0);
-  const bargeInStreakRef = useRef<number>(0);
+  const sttAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     isPlaybackActiveRef.current = isPlaybackActive;
     if (isPlaybackActive) {
       playbackStartTimeRef.current = Date.now();
       bargeInStreakRef.current = 0;
-      isGracePeriodRef.current = true;
+      bargeInTriggeredRef.current = false;
       silenceStartRef.current = null;
-      isSpeakingRef.current = false;
-      setIsUserSpeaking(false);
-      utteranceSlicesRef.current = [];
-    } else {
-      // 180ms grace window so speaker reverb/decay doesn't trip user speech detection
-      const timer = setTimeout(() => {
-        isGracePeriodRef.current = false;
-      }, 180);
-      return () => clearTimeout(timer);
+      if (!isSpeakingRef.current) {
+        utteranceSlicesRef.current = [];
+      }
     }
   }, [isPlaybackActive]);
 
@@ -182,54 +184,46 @@ export function useSpeechRecognition({
   }, []);
 
   /**
-   * Finalizes accumulated audio slices, downsamples to 16kHz WAV, and sends to /api/stt
+   * Sends 16kHz Float32 PCM directly to /api/stt with optional language hint.
    */
-  const submitRecordedAudio = useCallback(async () => {
-    const slices = utteranceSlicesRef.current;
-    utteranceSlicesRef.current = [];
-    isSpeakingRef.current = false;
-    setIsUserSpeaking(false);
-    silenceStartRef.current = null;
+  const transcribe16kAudio = useCallback(async (samples16k: Float32Array) => {
+    if (samples16k.length < 16000 * 0.22 || isTranscribingRef.current) return;
 
-    if (!slices.length || isTranscribingRef.current) return;
-
-    // Minimum samples check (~0.35s of speech)
-    const totalSamples = slices.reduce((acc, s) => acc + s.length, 0);
-    const nativeSampleRate = audioCtxRef.current?.sampleRate || 48000;
-    if (totalSamples < nativeSampleRate * 0.35) return;
-
-    const flattened = new Float32Array(totalSamples);
-    let offset = 0;
-    for (const slice of slices) {
-      flattened.set(slice, offset);
-      offset += slice.length;
-    }
-
-    // Downsample to 16kHz for instant transmission
-    const samples16k = downsampleTo16k(flattened, nativeSampleRate);
     const wavBlob = encodeWAV(samples16k, 16000);
-
     isTranscribingRef.current = true;
     setIsTranscribing(true);
+
+    sttAbortRef.current?.abort();
+    const controller = new AbortController();
+    sttAbortRef.current = controller;
+
     try {
+      const headers: Record<string, string> = { "Content-Type": "audio/wav" };
+      const langHint = getSttLanguageHint();
+      if (langHint) headers["x-stt-language"] = langHint;
+
       const res = await fetch("/api/stt", {
         method: "POST",
-        headers: { "Content-Type": "audio/wav" },
+        headers,
         body: wavBlob,
+        signal: controller.signal,
       });
 
       if (res.ok) {
-        // If call ended / mic stopped while STT was in-flight, drop the stale transcript
         if (!streamRef.current) return;
         const data = await res.json();
         const text = (data.transcript || "").trim();
         if (text) {
           setErrorMessage(null);
           setTranscript(text);
-          const durationMs = Math.max(400, Date.now() - (speechStartTimestampRef.current || Date.now()));
+          const durationMs = Math.max(
+            400,
+            Date.now() - (speechStartTimestampRef.current || Date.now())
+          );
           const words = text.split(/\s+/).filter(Boolean);
-          const wpm = Math.round((words.length / (durationMs / 60000)) || 120);
-          const pace: "slow" | "fast" | "moderate" = wpm > 175 ? "fast" : wpm < 90 ? "slow" : "moderate";
+          const wpm = Math.round(words.length / (durationMs / 60000) || 120);
+          const pace: "slow" | "fast" | "moderate" =
+            wpm > 175 ? "fast" : wpm < 90 ? "slow" : "moderate";
 
           const emotion: VoiceEmotion = {
             tone: pace === "slow" ? "hesitant" : pace === "fast" ? "excited" : "warm",
@@ -246,10 +240,12 @@ export function useSpeechRecognition({
       } else {
         setErrorMessage("Couldn't hear that clearly — try speaking again.");
       }
-    } catch (err) {
+    } catch (err: unknown) {
+      if ((err as Error)?.name === "AbortError") return;
       console.warn("[SpeechRecognition] Transcription request error:", err);
       setErrorMessage("Voice connection hiccuped — try speaking again.");
     } finally {
+      if (sttAbortRef.current === controller) sttAbortRef.current = null;
       isTranscribingRef.current = false;
       setIsTranscribing(false);
       speechStartTimestampRef.current = null;
@@ -257,8 +253,38 @@ export function useSpeechRecognition({
   }, []);
 
   /**
-   * Starts live audio stream and audio graph.
-   * Completely silent — zero system search bleeps or chimes.
+   * Flushes accumulated worklet PCM slices (at native sampleRate or 16kHz) to STT.
+   */
+  const submitWorkletAudio = useCallback(
+    async (sampleRateOverride?: number) => {
+      const slices = utteranceSlicesRef.current;
+      utteranceSlicesRef.current = [];
+      isSpeakingRef.current = false;
+      setIsUserSpeaking(false);
+      silenceStartRef.current = null;
+
+      if (!slices.length || isTranscribingRef.current) return;
+
+      const totalSamples = slices.reduce((acc, s) => acc + s.length, 0);
+      const rate = sampleRateOverride || audioCtxRef.current?.sampleRate || 48000;
+      if (totalSamples < rate * 0.25) return;
+
+      const flattened = new Float32Array(totalSamples);
+      let offset = 0;
+      for (const slice of slices) {
+        flattened.set(slice, offset);
+        offset += slice.length;
+      }
+
+      const samples16k = downsampleTo16k(flattened, rate);
+      await transcribe16kAudio(samples16k);
+    },
+    [transcribe16kAudio]
+  );
+
+  /**
+   * Starts off-main-thread microphone capture with lazy-loaded Silero VAD v5
+   * (falling back seamlessly to our custom 20ms AudioWorkletProcessor if needed).
    */
   const startListening = useCallback(async () => {
     if (typeof window === "undefined" || !navigator.mediaDevices?.getUserMedia) {
@@ -272,28 +298,35 @@ export function useSpeechRecognition({
       if (audioCtxRef.current?.state === "suspended") {
         await audioCtxRef.current.resume().catch(() => {});
       }
+      if (sileroVadRef.current && !sileroVadRef.current.listening) {
+        sileroVadRef.current.start().catch(() => {});
+      }
       return;
     }
 
-    // Deduplicate concurrent calls while getUserMedia is awaiting permission
-    if (isStartingRef.current) {
-      stopRequestedDuringStartRef.current = false;
+    // Prevent duplicate concurrent starts for the same active generation,
+    // while allowing an immediate fresh start after stopListening() bumped sessionGenRef.
+    if (startingGenRef.current !== null && startingGenRef.current === sessionGenRef.current) {
       return;
     }
-    isStartingRef.current = true;
-    stopRequestedDuringStartRef.current = false;
+    const gen = ++sessionGenRef.current;
+    startingGenRef.current = gen;
+
+    let localStream: MediaStream | null = null;
+    let localAudioCtx: AudioContext | null = null;
 
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: {
+          channelCount: 1,
           echoCancellation: true,
           noiseSuppression: true,
           autoGainControl: true,
         },
       });
+      localStream = stream;
 
-      // If stopListening() ran while getUserMedia was pending, release tracks immediately
-      if (stopRequestedDuringStartRef.current) {
+      if (sessionGenRef.current !== gen) {
         stream.getTracks().forEach((track) => track.stop());
         return;
       }
@@ -307,108 +340,235 @@ export function useSpeechRecognition({
         window.AudioContext ||
         (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       const audioCtx = new AudioCtxClass();
+      localAudioCtx = audioCtx;
       audioCtxRef.current = audioCtx;
 
       if (audioCtx.state === "suspended") {
         await audioCtx.resume().catch(() => {});
       }
 
+      if (sessionGenRef.current !== gen) {
+        audioCtx.close().catch(() => {});
+        return;
+      }
+
+      // Live FFT AnalyserNode for spectral AudioAura mic bands
       const source = audioCtx.createMediaStreamSource(stream);
       const analyser = audioCtx.createAnalyser();
-      analyser.fftSize = 256;
-      analyser.smoothingTimeConstant = 0.3;
-      analyserRef.current = analyser;
-
-      // 4096 buffer size gives ~85-92ms audio slices at 44.1/48kHz
-      const processor = audioCtx.createScriptProcessor(4096, 1, 1);
-      processorRef.current = processor;
-
+      analyser.fftSize = 128;
+      analyser.smoothingTimeConstant = 0.45;
       source.connect(analyser);
-      analyser.connect(processor);
+      analyserRef.current = analyser;
+      freqDataRef.current = new Uint8Array(analyser.frequencyBinCount);
 
-      // Silent gain to destination keeps processor running in Chrome/Safari without audio feedback
-      const silentGain = audioCtx.createGain();
-      silentGain.gain.value = 0;
-      processor.connect(silentGain);
-      silentGain.connect(audioCtx.destination);
+      // ── Path A: Lazy-loaded Silero VAD v5 (on-device ONNX + AudioWorklet) ──
+      let sileroReady = false;
+      if (typeof WebAssembly !== "undefined" && "audioWorklet" in audioCtx) {
+        try {
+          const { MicVAD } = await import("@ricky0123/vad-web");
+          if (sessionGenRef.current !== gen) {
+            return;
+          }
 
-      processor.onaudioprocess = (e) => {
-        const input = e.inputBuffer.getChannelData(0);
+          const vad = await MicVAD.new({
+            model: "v5",
+            baseAssetPath: "/vad/",
+            onnxWASMBasePath: "/vad/",
+            audioContext: audioCtx,
+            getStream: async () => stream,
+            pauseStream: async () => {},
+            resumeStream: async () => stream,
+            processorType: "AudioWorklet",
+            startOnLoad: false,
+            positiveSpeechThreshold: 0.55,
+            negativeSpeechThreshold: 0.35,
+            redemptionMs: 320,
+            preSpeechPadMs: 360,
+            minSpeechMs: 180,
+            submitUserSpeechOnPause: false,
+            ortConfig: (ort) => {
+              ort.env.logLevel = "error";
+              if (ort.env.wasm) {
+                ort.env.wasm.numThreads = 1;
+              }
+            },
+            onFrameProcessed: (probs, frame) => {
+              // Compute live volume for UI ring & aura fallback
+              let sum = 0;
+              for (let i = 0; i < frame.length; i++) sum += frame[i] * frame[i];
+              const rms = Math.sqrt(sum / frame.length);
+              currentVolumeRef.current = Math.min(1, rms * 14);
 
-        // Calculate instantaneous RMS volume
-        let sum = 0;
-        for (let i = 0; i < input.length; i++) {
-          sum += input[i] * input[i];
-        }
-        const rms = Math.sqrt(sum / input.length);
-        const normalizedVol = Math.min(1, rms * 14);
-        currentVolumeRef.current = normalizedVol;
+              // Maintain 16kHz rolling pre-roll (~12 frames * 32ms ≈ 384ms) for manual Send ↵ & barge-in
+              const copy = new Float32Array(frame);
+              preRollSlicesRef.current.push(copy);
+              if (preRollSlicesRef.current.length > 12) {
+                preRollSlicesRef.current.shift();
+              }
+              if (isSpeakingRef.current) {
+                utteranceSlicesRef.current.push(copy);
+              }
 
-        // While Satya is speaking: check for acoustic barge-in interruption
-        if (isPlaybackActiveRef.current) {
-          const elapsed = Date.now() - playbackStartTimeRef.current;
-          // Protect initial 1.5s from acoustic speaker bleed, and require intentional loud user voice
-          if (elapsed > 1500 && rms > 0.14) {
-            bargeInStreakRef.current = (bargeInStreakRef.current || 0) + 1;
-            if (bargeInStreakRef.current >= 2) {
-              bargeInStreakRef.current = 0;
+              // Lossless acoustic barge-in while Satya is actively speaking
+              if (isPlaybackActiveRef.current) {
+                const elapsed = Date.now() - playbackStartTimeRef.current;
+                if (elapsed > 350 && probs.isSpeech >= 0.72 && rms > 0.035) {
+                  bargeInStreakRef.current += 1;
+                  if (bargeInStreakRef.current >= 2) {
+                    bargeInStreakRef.current = 0;
+                    bargeInTriggeredRef.current = true;
+                    isSpeakingRef.current = true;
+                    speechStartTimestampRef.current = Date.now();
+                    utteranceSlicesRef.current = [...preRollSlicesRef.current];
+                    setIsUserSpeaking(true);
+                    setTranscript("");
+                    setErrorMessage(null);
+                    onSpeechStartRef.current?.();
+                  }
+                } else {
+                  bargeInStreakRef.current = 0;
+                }
+              }
+            },
+            onSpeechStart: () => {
+              // Ignore faint speaker bleed during active playback unless barge-in already tripped
+              if (isPlaybackActiveRef.current && !bargeInTriggeredRef.current) return;
+              isSpeakingRef.current = true;
+              speechStartTimestampRef.current = Date.now();
+              utteranceSlicesRef.current = [...preRollSlicesRef.current];
+              setIsUserSpeaking(true);
+              setTranscript("");
+              setErrorMessage(null);
               onSpeechStartRef.current?.();
+            },
+            onVADMisfire: () => {
+              isSpeakingRef.current = false;
+              utteranceSlicesRef.current = [];
+              setIsUserSpeaking(false);
+            },
+            onSpeechEnd: (audio16k: Float32Array) => {
+              if (isPlaybackActiveRef.current && !bargeInTriggeredRef.current) {
+                isSpeakingRef.current = false;
+                utteranceSlicesRef.current = [];
+                setIsUserSpeaking(false);
+                return;
+              }
+              bargeInTriggeredRef.current = false;
+              isSpeakingRef.current = false;
+              utteranceSlicesRef.current = [];
+              setIsUserSpeaking(false);
+              transcribe16kAudio(audio16k);
+            },
+          });
+
+          if (sessionGenRef.current !== gen) {
+            await vad.destroy().catch(() => {});
+            return;
+          }
+
+          sileroVadRef.current = vad;
+          await vad.start();
+          if (sessionGenRef.current !== gen) {
+            if (sileroVadRef.current === vad) sileroVadRef.current = null;
+            await vad.destroy().catch(() => {});
+            return;
+          }
+          sileroReady = true;
+        } catch (vadErr) {
+          console.warn("[SpeechRecognition] Silero VAD unavailable, using AudioWorklet fallback:", vadErr);
+        }
+      }
+
+      // ── Path B: Custom 20ms AudioWorkletNode Fallback (zero ScriptProcessorNode) ──
+      if (!sileroReady && sessionGenRef.current === gen && audioCtx.audioWorklet && typeof AudioWorkletNode !== "undefined") {
+        try {
+          await audioCtx.audioWorklet.addModule("/vad/mic-worklet.js");
+          if (sessionGenRef.current !== gen) return;
+
+          const worklet = new AudioWorkletNode(audioCtx, "her-mic-processor", {
+            processorOptions: { frameMs: 20 },
+          });
+          workletNodeRef.current = worklet;
+          analyser.connect(worklet);
+
+          // Silent sink keeps AudioWorklet active across Chrome/Safari without feedback
+          const silentGain = audioCtx.createGain();
+          silentGain.gain.value = 0;
+          worklet.connect(silentGain);
+          silentGain.connect(audioCtx.destination);
+
+          worklet.port.onmessage = (event: MessageEvent<{ frame: Float32Array; rms: number }>) => {
+            const { frame, rms } = event.data;
+            currentVolumeRef.current = Math.min(1, rms * 14);
+
+            // Keep 400ms pre-roll (20 frames * 20ms) rolling even during playback for lossless barge-in
+            const preRoll = preRollSlicesRef.current;
+            preRoll.push(frame);
+            if (preRoll.length > 20) preRoll.shift();
+
+            if (isPlaybackActiveRef.current) {
+              const elapsed = Date.now() - playbackStartTimeRef.current;
+              const bargeThreshold = Math.max(0.065, noiseFloorRef.current * 4.5);
+              if (elapsed > 350 && rms > bargeThreshold) {
+                bargeInStreakRef.current += 1;
+                if (bargeInStreakRef.current >= 3) {
+                  // ~60ms sustained user voice -> lossless barge-in preserving pre-roll!
+                  bargeInStreakRef.current = 0;
+                  isSpeakingRef.current = true;
+                  speechStartTimestampRef.current = Date.now();
+                  utteranceSlicesRef.current = [...preRoll];
+                  silenceStartRef.current = null;
+                  setIsUserSpeaking(true);
+                  setTranscript("");
+                  setErrorMessage(null);
+                  onSpeechStartRef.current?.();
+                }
+              } else {
+                bargeInStreakRef.current = 0;
+              }
+              return;
             }
-          } else {
-            bargeInStreakRef.current = 0;
-          }
-          return;
+
+            if (rms < 0.02) {
+              noiseFloorRef.current = noiseFloorRef.current * 0.96 + rms * 0.04;
+            }
+
+            const startThreshold = Math.max(0.018, noiseFloorRef.current * 2.9);
+            const holdThreshold = Math.max(0.012, noiseFloorRef.current * 2.0);
+
+            if ((!isSpeakingRef.current && rms >= startThreshold) || (isSpeakingRef.current && rms >= holdThreshold)) {
+              silenceStartRef.current = null;
+              if (!isSpeakingRef.current) {
+                isSpeakingRef.current = true;
+                speechStartTimestampRef.current = Date.now();
+                setIsUserSpeaking(true);
+                setTranscript("");
+                setErrorMessage(null);
+                onSpeechStartRef.current?.();
+                utteranceSlicesRef.current = [...preRoll];
+              } else {
+                utteranceSlicesRef.current.push(frame);
+              }
+            } else if (isSpeakingRef.current) {
+              utteranceSlicesRef.current.push(frame);
+              const now = Date.now();
+              if (silenceStartRef.current === null) {
+                silenceStartRef.current = now;
+              } else if (now - silenceStartRef.current >= silenceTimeoutMsRef.current) {
+                submitWorkletAudio();
+              }
+            }
+          };
+        } catch (workletErr) {
+          console.warn("[SpeechRecognition] AudioWorklet fallback unavailable:", workletErr);
         }
-
-        // Post-speech echo grace period
-        if (isGracePeriodRef.current) {
-          return;
-        }
-
-        // Maintain rolling 450ms pre-roll buffer (~5 slices of 4096 samples)
-        const sliceCopy = new Float32Array(input);
-        const preRoll = preRollSlicesRef.current;
-        preRoll.push(sliceCopy);
-        if (preRoll.length > 5) {
-          preRoll.shift();
-        }
-
-        // Adapt ambient noise floor slowly during quiet moments
-        if (rms < 0.02) {
-          noiseFloorRef.current = noiseFloorRef.current * 0.95 + rms * 0.05;
-        }
-
-        // Adaptive speech trigger threshold
-        const SPEECH_START_THRESHOLD = Math.max(0.016, noiseFloorRef.current * 2.8);
-
-        if (rms >= SPEECH_START_THRESHOLD) {
-          silenceStartRef.current = null;
-          if (!isSpeakingRef.current) {
-            isSpeakingRef.current = true;
-            speechStartTimestampRef.current = Date.now();
-            setIsUserSpeaking(true);
-            setTranscript("");
-            setErrorMessage(null);
-            onSpeechStartRef.current?.();
-
-            // Prepend pre-roll buffer so initial words ("Hi", "Hey") are fully preserved
-            utteranceSlicesRef.current = [...preRollSlicesRef.current];
-          } else {
-            utteranceSlicesRef.current.push(sliceCopy);
-          }
-        } else if (isSpeakingRef.current) {
-          // Trailing silence detection after user started speaking
-          utteranceSlicesRef.current.push(sliceCopy);
-          const now = Date.now();
-          if (silenceStartRef.current === null) {
-            silenceStartRef.current = now;
-          } else if (now - silenceStartRef.current >= silenceTimeoutMsRef.current) {
-            // Conversational pause completed — submit utterance for transcription
-            submitRecordedAudio();
-          }
-        }
-      };
+      }
     } catch (err: unknown) {
+      if (sessionGenRef.current !== gen) {
+        localStream?.getTracks().forEach((t) => t.stop());
+        localAudioCtx?.close().catch(() => {});
+        return;
+      }
       const errorName = (err as { name?: string })?.name;
       if (errorName === "NotAllowedError" || errorName === "PermissionDeniedError") {
         setMicPermission("denied");
@@ -418,31 +578,43 @@ export function useSpeechRecognition({
       }
       setIsListening(false);
     } finally {
-      isStartingRef.current = false;
+      if (startingGenRef.current === gen) {
+        startingGenRef.current = null;
+      }
     }
-  }, [submitRecordedAudio]);
+  }, [transcribe16kAudio, submitWorkletAudio]);
 
-  /**
-   * Stops audio stream and cleans up all audio graph resources
-   */
   const stopListening = useCallback(() => {
-    if (isStartingRef.current) {
-      stopRequestedDuringStartRef.current = true;
-    }
+    sessionGenRef.current += 1;
+    startingGenRef.current = null;
+    sttAbortRef.current?.abort();
+    sttAbortRef.current = null;
+
     setIsListening(false);
     setIsUserSpeaking(false);
+    setIsTranscribing(false);
+    isTranscribingRef.current = false;
     isSpeakingRef.current = false;
+    bargeInTriggeredRef.current = false;
+    bargeInStreakRef.current = 0;
     currentVolumeRef.current = 0;
     silenceStartRef.current = null;
     speechStartTimestampRef.current = null;
     preRollSlicesRef.current = [];
     utteranceSlicesRef.current = [];
 
-    if (processorRef.current) {
+    if (sileroVadRef.current) {
+      const vad = sileroVadRef.current;
+      sileroVadRef.current = null;
+      vad.destroy().catch(() => {});
+    }
+
+    if (workletNodeRef.current) {
       try {
-        processorRef.current.disconnect();
+        workletNodeRef.current.port.onmessage = null;
+        workletNodeRef.current.disconnect();
       } catch {}
-      processorRef.current = null;
+      workletNodeRef.current = null;
     }
 
     if (analyserRef.current) {
@@ -450,6 +622,7 @@ export function useSpeechRecognition({
         analyserRef.current.disconnect();
       } catch {}
       analyserRef.current = null;
+      freqDataRef.current = null;
     }
 
     if (audioCtxRef.current) {
@@ -469,16 +642,46 @@ export function useSpeechRecognition({
     return currentVolumeRef.current;
   }, []);
 
+  const getMicFrequencyBands = useCallback((): AudioFrequencyBands => {
+    const analyser = analyserRef.current;
+    const data = freqDataRef.current;
+    if (!analyser || !data || data.length === 0) {
+      const vol = currentVolumeRef.current;
+      return vol > 0 ? { low: vol, mid: vol * 0.85, high: vol * 0.5, overall: vol } : ZERO_BANDS;
+    }
+    analyser.getByteFrequencyData(data);
+    const n = data.length;
+    const lowEnd = Math.max(1, Math.floor(n * 0.22));
+    const midEnd = Math.max(lowEnd + 1, Math.floor(n * 0.62));
+    let lowSum = 0;
+    let midSum = 0;
+    let highSum = 0;
+    for (let i = 0; i < n; i++) {
+      if (i < lowEnd) lowSum += data[i];
+      else if (i < midEnd) midSum += data[i];
+      else highSum += data[i];
+    }
+    const low = Math.min(1, lowSum / (lowEnd * 130));
+    const mid = Math.min(1, midSum / ((midEnd - lowEnd) * 120));
+    const high = Math.min(1, highSum / (Math.max(1, n - midEnd) * 100));
+    const overall = Math.max(currentVolumeRef.current, Math.min(1, low * 0.35 + mid * 0.5 + high * 0.15));
+    return { low, mid, high, overall };
+  }, []);
+
   const requestMicPermission = useCallback(async (): Promise<boolean> => {
     await startListening();
     return streamRef.current !== null;
   }, [startListening]);
 
   const submitTranscript = useCallback(() => {
-    if (isSpeakingRef.current) {
-      submitRecordedAudio();
+    if (!isSpeakingRef.current) return;
+    if (sileroVadRef.current) {
+      // Captured frames in Silero mode are already 16kHz
+      submitWorkletAudio(16000);
+    } else {
+      submitWorkletAudio();
     }
-  }, [submitRecordedAudio]);
+  }, [submitWorkletAudio]);
 
   const clearTranscript = useCallback(() => {
     setTranscript("");
@@ -504,5 +707,6 @@ export function useSpeechRecognition({
     submitTranscript,
     clearTranscript,
     getMicVolume,
+    getMicFrequencyBands,
   };
 }

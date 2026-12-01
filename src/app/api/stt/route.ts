@@ -84,6 +84,16 @@ export async function POST(req: NextRequest) {
         groqFormData.append("response_format", "verbose_json");
         groqFormData.append("temperature", "0.0");
 
+        // Optional ISO-639-1 language hint skips Whisper language-ID pass on short voice turns
+        const langHint = (
+          req.headers.get("x-stt-language") ||
+          req.nextUrl.searchParams.get("lang") ||
+          ""
+        ).trim().toLowerCase();
+        if (/^[a-z]{2}$/.test(langHint)) {
+          groqFormData.append("language", langHint);
+        }
+
         const groqRes = await fetch("https://api.groq.com/openai/v1/audio/transcriptions", {
           method: "POST",
           headers: {

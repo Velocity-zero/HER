@@ -51,30 +51,44 @@ class MockSuccessProvider implements ChatProvider {
 
 test("Provider Router — Capability Detection & Registration", () => {
   const router = new LLMRouter();
-  const opencode = router.getProvider("opencode");
   const nvidia = router.getProvider("nvidia");
+  const groq = router.getProvider("groq");
 
-  assert.ok(opencode, "OpenCode Zen provider must be registered");
   assert.ok(nvidia, "NVIDIA provider must be registered");
-  assert.equal(opencode?.modelName, (process.env.OPENCODE_ZEN_MODEL || "deepseek-v4-flash-free").replace(/^deepseek-ai\//, ""));
-  assert.equal(opencode?.capabilities.supportsReasoning, true);
+  assert.ok(groq, "Groq provider must be registered");
+  assert.equal(router.getProvider("opencode"), undefined, "Deleted OpenCode provider must not be registered");
   assert.equal(nvidia?.capabilities.supportsStreaming, true);
+  assert.equal(groq?.capabilities.supportsStreaming, true);
 });
 
 test("Provider Router — Environment Variable Switching", () => {
-  const router = new LLMRouter();
-  process.env.PRIMARY_PROVIDER = "opencode";
-  let chain = router.resolveProviderChain();
-  assert.equal(chain.primary.providerName, "opencode");
-  assert.equal(chain.fallback.providerName, "nvidia");
+  const prevPrimary = process.env.PRIMARY_PROVIDER;
+  const prevGroq = process.env.GROQ_API_KEY;
+  const prevNvidia = process.env.NVIDIA_API_KEY;
 
-  process.env.PRIMARY_PROVIDER = "nvidia";
-  chain = router.resolveProviderChain();
-  assert.equal(chain.primary.providerName, "nvidia");
-  assert.equal(chain.fallback.providerName, "opencode");
+  process.env.NVIDIA_API_KEY = "nvapi-switch-test";
+  process.env.GROQ_API_KEY = "gsk_switch_test";
 
-  // Reset
-  delete process.env.PRIMARY_PROVIDER;
+  try {
+    const router = new LLMRouter();
+
+    process.env.PRIMARY_PROVIDER = "groq";
+    let chain = router.resolveProviderChain();
+    assert.equal(chain.primary.providerName, "groq");
+    assert.equal(chain.fallback.providerName, "nvidia");
+
+    process.env.PRIMARY_PROVIDER = "nvidia";
+    chain = router.resolveProviderChain();
+    assert.equal(chain.primary.providerName, "nvidia");
+    assert.equal(chain.fallback.providerName, "groq");
+  } finally {
+    if (prevPrimary === undefined) delete process.env.PRIMARY_PROVIDER;
+    else process.env.PRIMARY_PROVIDER = prevPrimary;
+    if (prevGroq === undefined) delete process.env.GROQ_API_KEY;
+    else process.env.GROQ_API_KEY = prevGroq;
+    if (prevNvidia === undefined) delete process.env.NVIDIA_API_KEY;
+    else process.env.NVIDIA_API_KEY = prevNvidia;
+  }
 });
 
 test("Provider Router — Automatic Fallback on Primary Failure", async () => {
@@ -128,8 +142,8 @@ test("Provider Router — Streaming Automatic Fallback", async () => {
 
 test("Provider Router — Diagnostics & Audit Logging", () => {
   const audit = formatMigrationAuditLog({
-    provider: "opencode",
-    model: "deepseek-ai/deepseek-v4-pro",
+    provider: "groq",
+    model: "qwen/qwen3.8-27b",
     promptChars: 40,
     promptTokens: 10,
     completionTokens: 5,
@@ -144,8 +158,8 @@ test("Provider Router — Diagnostics & Audit Logging", () => {
     providerSwitchReason: "504 Gateway Timeout",
   });
 
-  assert.ok(audit.includes("Provider: opencode"));
-  assert.ok(audit.includes("Model: deepseek-ai/deepseek-v4-pro"));
+  assert.ok(audit.includes("Provider: groq"));
+  assert.ok(audit.includes("Model: qwen/qwen3.8-27b"));
   assert.ok(audit.includes("Fallback Used: true"));
   assert.ok(audit.includes("Switch Reason: 504 Gateway Timeout"));
 });

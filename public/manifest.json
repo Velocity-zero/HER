@@ -1,9 +1,9 @@
 {
   "name": "Satyabhama — Your AI Companion",
   "short_name": "Satya",
-  "id": "/chat",
+  "id": "/",
   "description": "Satyabhama (Satya) — an emotionally intelligent AI companion. Warm, intimate, and always here for you.",
-  "start_url": "/chat",
+  "start_url": "/",
   "scope": "/",
   "display": "standalone",
   "orientation": "portrait",

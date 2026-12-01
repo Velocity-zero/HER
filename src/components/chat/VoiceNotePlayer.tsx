@@ -33,7 +33,6 @@ export default function VoiceNotePlayer({
   duration = 0,
   transcript,
   isAssistant = true,
-  voiceEmotion,
 }: VoiceNotePlayerProps) {
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
@@ -292,14 +291,6 @@ export default function VoiceNotePlayer({
           </div>
         </div>
       </div>
-
-      {/* Optional: Voice emotion pill badge */}
-      {voiceEmotion && (
-        <div className="mt-2 flex items-center gap-1.5 text-[10px] text-her-text-muted/65 italic">
-          <span className="inline-block h-1.5 w-1.5 rounded-full bg-her-accent/50" />
-          <span>vocal nuance: {voiceEmotion}</span>
-        </div>
-      )}
 
       {/* Transcript collapsible preview */}
       {transcript && transcript.trim() && (

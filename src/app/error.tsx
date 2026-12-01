@@ -1,7 +1,6 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import Link from "next/link";
 
 /**
  * Global app error boundary (root segment).
@@ -29,7 +28,7 @@ export default function GlobalError({
         something hiccuped
       </h1>
       <p className="mb-8 max-w-[280px] text-[12px] leading-relaxed text-her-text-muted/55">
-        give it a moment and try again.
+        try again — your conversation is safe.
       </p>
       <div className="flex items-center gap-3">
         <button
@@ -38,12 +37,6 @@ export default function GlobalError({
         >
           try again
         </button>
-        <Link
-          href="/"
-          className="min-h-[44px] rounded-full px-4 py-2.5 text-[11px] tracking-[0.06em] text-her-text-muted/40 transition-colors duration-300 hover:text-her-text-muted/65"
-        >
-          back to landing
-        </Link>
       </div>
 
       <button

@@ -15,14 +15,6 @@ export function isTouchDevice(): boolean {
 }
 
 /**
- * Human-pacing delay — brief pause so responses don't feel instant.
- * Returns a promise that resolves after a random 350–900ms.
- */
-export function humanDelay(): Promise<void> {
-  return new Promise<void>((r) => setTimeout(r, 350 + Math.random() * 550));
-}
-
-/**
  * Authenticated fetch wrapper — injects the Supabase JWT Bearer token
  * into the Authorization header of every API call.
  *

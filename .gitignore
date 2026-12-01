@@ -42,11 +42,8 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
-run-kontext.json
-dry-kontext.json
-.gitignore
-dry-klein.json
-.gitignore
-.gitignore
-dry-full.json
-run-klein.json
+
+# synced Silero VAD / ONNX runtime binaries (populated via npm postinstall)
+/public/vad/*.onnx
+/public/vad/ort-wasm-*
+/public/vad/vad.worklet.bundle.min.js

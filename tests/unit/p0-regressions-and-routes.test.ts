@@ -4,7 +4,13 @@ import fs from "node:fs";
 import path from "node:path";
 import { NextRequest } from "next/server";
 
-import { resolveNvidiaChatApiKey, verifyCronAuth } from "../../src/lib/api-auth";
+import {
+  resolveNvidiaChatApiKey,
+  verifyCronAuth,
+  validateApiRequest,
+  _clearAuthTokenCache,
+} from "../../src/lib/api-auth";
+import { SignJWT } from "jose";
 import {
   urlBase64ToUint8Array,
   isQuietHours,
@@ -116,7 +122,7 @@ test("POST /api/chat?stream=true returns non-200 HTTP error on pre-chunk provide
   const prevPrimary = process.env.PRIMARY_PROVIDER;
   const prevNvidiaKey = process.env.NVIDIA_API_KEY;
   const originalNvidia = router.getProvider("nvidia");
-  const originalOpenCode = router.getProvider("opencode");
+  const originalGroq = router.getProvider("groq");
 
   const failingProvider: ChatProvider = {
     providerName: "nvidia",
@@ -156,7 +162,7 @@ test("POST /api/chat?stream=true returns non-200 HTTP error on pre-chunk provide
     assert.equal(res.status, 429);
   } finally {
     router.clearProviders();
-    if (originalOpenCode) router.registerProvider(originalOpenCode);
+    if (originalGroq) router.registerProvider(originalGroq);
     if (originalNvidia) router.registerProvider(originalNvidia);
     if (prevPrimary === undefined) delete process.env.PRIMARY_PROVIDER;
     else process.env.PRIMARY_PROVIDER = prevPrimary;
@@ -169,7 +175,7 @@ test("POST /api/chat?stream=true returns non-200 on empty (zero-chunk) stream an
   const prevPrimary = process.env.PRIMARY_PROVIDER;
   const prevNvidiaKey = process.env.NVIDIA_API_KEY;
   const originalNvidia = router.getProvider("nvidia");
-  const originalOpenCode = router.getProvider("opencode");
+  const originalGroq = router.getProvider("groq");
 
   const emptyProvider: ChatProvider = {
     providerName: "nvidia",
@@ -236,7 +242,7 @@ test("POST /api/chat?stream=true returns non-200 on empty (zero-chunk) stream an
     assert.equal(bodyText, "hey, i'm here 😊");
   } finally {
     router.clearProviders();
-    if (originalOpenCode) router.registerProvider(originalOpenCode);
+    if (originalGroq) router.registerProvider(originalGroq);
     if (originalNvidia) router.registerProvider(originalNvidia);
     if (prevPrimary === undefined) delete process.env.PRIMARY_PROVIDER;
     else process.env.PRIMARY_PROVIDER = prevPrimary;
@@ -421,4 +427,94 @@ test("API routes reject invalid payloads cleanly with 4xx status codes", async (
     })
   );
   assert.equal(subRes.status, 400);
+});
+
+// ── 8. Local Cryptographic JWT Auth Verification (P0 Voice Latency Fix) ──
+
+test("validateApiRequest verifies Supabase HS256 JWTs locally via jose with zero remote RTT", async () => {
+  const prevUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
+  const prevAnon = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+  const prevSecret = process.env.SUPABASE_JWT_SECRET;
+  const origFetch = globalThis.fetch;
+
+  const supabaseUrl = "https://local-jwt-test.supabase.co";
+  const secret = "super-secret-supabase-jwt-signing-key-2026";
+  process.env.NEXT_PUBLIC_SUPABASE_URL = supabaseUrl;
+  process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY = "eyJhbGciOiJIUzI1NiJ9.anon.placeholder";
+  process.env.SUPABASE_JWT_SECRET = secret;
+  _clearAuthTokenCache();
+
+  let remoteFetchCalled = false;
+  globalThis.fetch = (async () => {
+    remoteFetchCalled = true;
+    throw new Error("Local JWT verification must not hit remote Supabase auth endpoint");
+  }) as typeof fetch;
+
+  try {
+    const key = new TextEncoder().encode(secret);
+    const validJwt = await new SignJWT({ role: "authenticated" })
+      .setProtectedHeader({ alg: "HS256", typ: "JWT" })
+      .setIssuer(`${supabaseUrl}/auth/v1`)
+      .setSubject("user-satya-42")
+      .setIssuedAt()
+      .setExpirationTime("5m")
+      .sign(key);
+
+    const validReq = new NextRequest("http://localhost:3000/api/chat", {
+      headers: { authorization: `Bearer ${validJwt}` },
+    });
+    const okRes = await validateApiRequest(validReq);
+    assert.equal(okRes.error, null);
+    assert.equal(okRes.userId, "user-satya-42");
+    assert.equal(remoteFetchCalled, false, "First valid token verification must stay local");
+
+    // Second call hits the verified-token cache cleanly
+    const cachedRes = await validateApiRequest(validReq);
+    assert.equal(cachedRes.error, null);
+    assert.equal(cachedRes.userId, "user-satya-42");
+
+    // Tampered signature must be rejected locally with 401
+    const badKey = new TextEncoder().encode("wrong-secret-key-for-signature-test");
+    const forgedJwt = await new SignJWT({ role: "authenticated" })
+      .setProtectedHeader({ alg: "HS256", typ: "JWT" })
+      .setIssuer(`${supabaseUrl}/auth/v1`)
+      .setSubject("attacker-99")
+      .setIssuedAt()
+      .setExpirationTime("5m")
+      .sign(badKey);
+    const forgedRes = await validateApiRequest(
+      new NextRequest("http://localhost:3000/api/chat", {
+        headers: { authorization: `Bearer ${forgedJwt}` },
+      })
+    );
+    assert.equal(forgedRes.userId, null);
+    assert.equal(forgedRes.error?.status, 401);
+    assert.equal(remoteFetchCalled, false);
+
+    // Expired JWT must be rejected locally with 401
+    const expiredJwt = await new SignJWT({ role: "authenticated" })
+      .setProtectedHeader({ alg: "HS256", typ: "JWT" })
+      .setIssuer(`${supabaseUrl}/auth/v1`)
+      .setSubject("user-expired")
+      .setIssuedAt(Math.floor(Date.now() / 1000) - 600)
+      .setExpirationTime(Math.floor(Date.now() / 1000) - 60)
+      .sign(key);
+    const expiredRes = await validateApiRequest(
+      new NextRequest("http://localhost:3000/api/chat", {
+        headers: { authorization: `Bearer ${expiredJwt}` },
+      })
+    );
+    assert.equal(expiredRes.userId, null);
+    assert.equal(expiredRes.error?.status, 401);
+    assert.equal(remoteFetchCalled, false);
+  } finally {
+    _clearAuthTokenCache();
+    globalThis.fetch = origFetch;
+    if (prevUrl === undefined) delete process.env.NEXT_PUBLIC_SUPABASE_URL;
+    else process.env.NEXT_PUBLIC_SUPABASE_URL = prevUrl;
+    if (prevAnon === undefined) delete process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+    else process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY = prevAnon;
+    if (prevSecret === undefined) delete process.env.SUPABASE_JWT_SECRET;
+    else process.env.SUPABASE_JWT_SECRET = prevSecret;
+  }
 });

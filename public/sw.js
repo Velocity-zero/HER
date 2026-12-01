@@ -4,7 +4,7 @@
 // and prevents the "page couldn't load" failure caused by stale HTML
 // referencing old build hashes.
 
-const CACHE_VERSION = "20260727-20";
+const CACHE_VERSION = "20261201-21";
 const CACHE_NAME = `her-static-${CACHE_VERSION}`;
 
 // Install: take over immediately, no pre-caching of pages.
@@ -50,7 +50,7 @@ self.addEventListener("push", (event) => {
 });
 
 // Notification click: open or focus the correct conversation.
-// If the notification carries a conversationId, the URL becomes /chat?c=<id>
+// If the notification carries a conversationId, the URL becomes /?c=<id>
 // so the chat page can switch to that conversation on load. If the app is
 // already open, we postMessage the id so the page can switch in-place
 // without a navigation.
@@ -59,18 +59,22 @@ self.addEventListener("notificationclick", (event) => {
 
   const data = event.notification.data || {};
   const convoId = data.conversationId || null;
-  const targetUrl = convoId ? `/chat?c=${encodeURIComponent(convoId)}` : (data.url || "/chat");
+  const fallbackUrl = data.url === "/chat" ? "/" : (data.url || "/");
+  const targetUrl = convoId ? `/?c=${encodeURIComponent(convoId)}` : fallbackUrl;
 
   event.waitUntil(
     self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((clientList) => {
       for (const client of clientList) {
-        if (client.url.includes("/chat") && "focus" in client) {
-          // Tell the live page to switch — no full reload needed.
-          if (convoId) {
-            client.postMessage({ type: "her:open-conversation", conversationId: convoId });
+        try {
+          const clientUrl = new URL(client.url);
+          if (clientUrl.origin === self.location.origin && "focus" in client) {
+            // Tell the live page to switch — no full reload needed.
+            if (convoId) {
+              client.postMessage({ type: "her:open-conversation", conversationId: convoId });
+            }
+            return client.focus();
           }
-          return client.focus();
-        }
+        } catch {}
       }
       return self.clients.openWindow(targetUrl);
     })

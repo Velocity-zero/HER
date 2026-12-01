@@ -42,9 +42,6 @@ interface MessageBubbleProps {
   /** Image action callbacks — only for messages with generated images */
   imageActions?: {
     onDownload?: (imageUrl: string) => void;
-    onCopyPrompt?: () => void;
-    onReusePrompt?: () => void;
-    onUseAsEditSource?: (imageUrl: string) => void;
   };
   /** Dynamic thinking state label from surface copy bundle */
   thinkingLabel?: string;
@@ -454,6 +451,9 @@ function MessageBubbleInner({
       }`}
       style={{ animationDelay: `${Math.min(index * 30, 150)}ms`, animationFillMode: "backwards", touchAction: "pan-y" }}
       onMouseEnter={revealReply}
+      onMouseMove={() => {
+        if (isUser && !showActionBar && !isEditing) revealReply();
+      }}
       onMouseLeave={hideDesktopActions}
       onTouchStart={handleTouchStart}
       onTouchMove={handleTouchMove}
@@ -699,53 +699,16 @@ function MessageBubbleInner({
           </div>
         ) : null}
 
-        {/* Image actions — download, copy prompt, reuse, edit source */}
-        {showActions && (
+        {/* Image actions — save only */}
+        {showActions && imageActions.onDownload && (
           <div className="flex flex-wrap gap-1 px-3 pb-2.5 pt-1">
-            {/* Download */}
-            {imageActions.onDownload && (
-              <button
-                onClick={() => imageActions.onDownload!(message.image!)}
-                aria-label="Save image"
-                className="min-h-[44px] min-w-[44px] rounded-full border border-her-border/12 bg-her-bg/50 px-2.5 py-1 text-[10px] text-her-text-muted/35 transition-all duration-150 hover:border-her-accent/15 hover:text-her-text-muted/55"
-              >
-                ↓ save
-              </button>
-            )}
-            {/* Copy prompt */}
-            {imageActions.onCopyPrompt && (
-              <button
-                onClick={() => {
-                  imageActions.onCopyPrompt!();
-                  setCopied(true);
-                  setTimeout(() => setCopied(false), 1500);
-                }}
-                aria-label={copied ? "Prompt copied" : "Copy image prompt"}
-                className="min-h-[44px] min-w-[44px] rounded-full border border-her-border/12 bg-her-bg/50 px-2.5 py-1 text-[10px] text-her-text-muted/35 transition-all duration-150 hover:border-her-accent/15 hover:text-her-text-muted/55"
-              >
-                {copied ? "✓ copied" : "copy prompt"}
-              </button>
-            )}
-            {/* Reuse prompt */}
-            {imageActions.onReusePrompt && (
-              <button
-                onClick={() => imageActions.onReusePrompt!()}
-                aria-label="Reuse this prompt in Image Studio"
-                className="min-h-[44px] min-w-[44px] rounded-full border border-her-border/12 bg-her-bg/50 px-2.5 py-1 text-[10px] text-her-text-muted/35 transition-all duration-150 hover:border-her-accent/15 hover:text-her-text-muted/55"
-              >
-                reuse
-              </button>
-            )}
-            {/* Use as edit source */}
-            {imageActions.onUseAsEditSource && (
-              <button
-                onClick={() => imageActions.onUseAsEditSource!(message.image!)}
-                aria-label="Edit this image"
-                className="min-h-[44px] min-w-[44px] rounded-full border border-her-border/12 bg-her-bg/50 px-2.5 py-1 text-[10px] text-her-text-muted/35 transition-all duration-150 hover:border-her-accent/15 hover:text-her-text-muted/55"
-              >
-                edit this
-              </button>
-            )}
+            <button
+              onClick={() => imageActions.onDownload!(message.image!)}
+              aria-label="Save image"
+              className="min-h-[44px] min-w-[44px] rounded-full border border-her-border/12 bg-her-bg/50 px-2.5 py-1 text-[10px] text-her-text-muted/35 transition-all duration-150 hover:border-her-accent/15 hover:text-her-text-muted/55"
+            >
+              ↓ save
+            </button>
           </div>
         )}
       </div>

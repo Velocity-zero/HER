@@ -199,9 +199,7 @@ export async function POST(req: NextRequest) {
     const chatApiKey =
       process.env.NVIDIA_API_KEY ||
       process.env.NVIDIA_CHAT_API_KEY ||
-      process.env.GROQ_API_KEY ||
-      process.env.OPENCODE_ZEN_API_KEY ||
-      process.env.OPENCODE_ZEN_KEY;
+      process.env.GROQ_API_KEY;
     if (!chatApiKey || chatApiKey.startsWith("your_")) {
       const missingKeyMsg = "Missing API key. Set NVIDIA_API_KEY or GROQ_API_KEY in your environment.";
       console.error("[HER API] Key error:", missingKeyMsg);

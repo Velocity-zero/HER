@@ -5,6 +5,7 @@ on:
     branches: ["**"]
   pull_request:
     branches: ["**"]
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -26,11 +27,26 @@ jobs:
           node-version: "22"
           cache: "npm"
 
-      - name: Install dependencies
+      - name: Install dependencies (and sync Silero VAD assets via postinstall)
         run: npm ci
 
-      - name: TypeScript type check
-        run: npm run typecheck
+      - name: Verify lazy-loaded Silero VAD & AudioWorklet assets
+        run: |
+          for f in \
+            public/vad/mic-worklet.js \
+            public/vad/silero_vad_v5.onnx \
+            public/vad/vad.worklet.bundle.min.js \
+            public/vad/ort-wasm-simd-threaded.mjs \
+            public/vad/ort-wasm-simd-threaded.wasm; do
+            test -s "$f" || { echo "Missing required VAD asset: $f"; exit 1; }
+          done
+
+      - name: Generate Next.js route types & TypeScript type check
+        run: |
+          npx next typegen
+          npm run typecheck
+        env:
+          NEXT_TELEMETRY_DISABLED: "1"
 
       - name: ESLint check
         run: npm run lint

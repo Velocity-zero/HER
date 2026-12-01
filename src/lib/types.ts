@@ -189,19 +189,3 @@ export interface AutoImageResult {
     attempts: number;
   };
 }
-
-/** State for the Image Studio advanced controls */
-export interface ImageStudioState {
-  mode: ImageStudioMode;
-  modelId: string;
-  prompt: string;
-  aspect_ratio: string;
-  steps?: number;
-  cfg_scale?: number;
-  negative_prompt?: string;
-  seed?: number;
-  /** Source image for edit mode (base64 data URL) */
-  sourceImage?: string;
-  /** Whether the advanced panel is expanded */
-  advancedOpen: boolean;
-}

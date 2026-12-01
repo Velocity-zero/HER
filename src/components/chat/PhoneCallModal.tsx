@@ -1,498 +1,654 @@
 "use client";
 
 import { useEffect, useState, useCallback, useRef } from "react";
-import AudioAura, { AuraState } from "./AudioAura";
-import type { Message } from "@/lib/types";
+import {
+  ChevronDown,
+  Mic,
+  MicOff,
+  PhoneOff,
+  Captions,
+  CaptionsOff,
+  AlertCircle,
+} from "lucide-react";
+import AudioAura, { type AuraState } from "./AudioAura";
 import type { MicPermissionState } from "@/lib/use-speech-recognition";
+import type { AudioFrequencyBands } from "@/lib/voice-player";
 
-export interface CallVoice {
-  id: string;
-  name: string;
-  label: string;
-  description: string;
-  previewText: string;
-}
-
-export const CALL_VOICES: CallVoice[] = [
-  {
-    id: "en-US-AvaMultilingualNeural",
-    name: "Satya",
-    label: "Satya",
-    description: "Warm, natural, emotionally expressive female voice",
-    previewText: "Hey, I was just thinking about you.",
-  },
-];
-
-interface PhoneCallModalProps {
+export interface PhoneCallModalProps {
   isOpen: boolean;
-  onClose: () => void;
-  messages: Message[];
+  isMinimized: boolean;
+  callDuration: number;
+  callStatus: "connecting" | "connected";
+  onMinimize: () => void;
+  onExpand: () => void;
+  onEndCall: () => void;
   isStreaming: boolean;
   isTyping: boolean;
-  onSendMessage?: (text: string) => void;
   isPlayingVoice: boolean;
-  isSynthesizingVoice?: boolean;
+  isSynthesizingVoice: boolean;
   currentVoiceSentence: string;
-  selectedVoice: string;
-  onChangeVoice: (voice: string) => void;
-  stopVoice: () => void;
-  onInterrupt?: () => void;
-  onSpeakText?: (text: string) => void;
-  getVoiceVolume: () => number;
-  isListening?: boolean;
-  isUserSpeaking?: boolean;
-  isTranscribing?: boolean;
-  isMuted?: boolean;
-  onToggleMute?: () => void;
-  userTranscript?: string;
-  micPermission?: MicPermissionState;
-  errorMessage?: string | null;
-  onRequestMicPermission?: () => Promise<boolean>;
-  startListening?: () => void;
-  stopListening?: () => void;
-  submitTranscript?: () => void;
-  unlockAudio?: () => void;
-  getMicVolume?: () => number;
+  onInterrupt: () => void;
+  getVoiceBands: () => AudioFrequencyBands;
+  getMicBands: () => AudioFrequencyBands;
+  getMicVolume: () => number;
+  isListening: boolean;
+  isUserSpeaking: boolean;
+  isTranscribing: boolean;
+  isMuted: boolean;
+  onToggleMute: () => void;
+  userTranscript: string;
+  micPermission: MicPermissionState;
+  errorMessage: string | null;
+  onRequestMicPermission: () => Promise<boolean>;
+  startListening: () => void;
+  submitTranscript: () => void;
+  unlockAudio: () => void;
+}
+
+function formatDuration(totalSeconds: number): string {
+  const mins = Math.floor(totalSeconds / 60);
+  const secs = totalSeconds % 60;
+  return `${mins.toString().padStart(2, "0")}:${secs.toString().padStart(2, "0")}`;
 }
 
 export default function PhoneCallModal({
   isOpen,
-  onClose,
+  isMinimized,
+  callDuration,
+  callStatus,
+  onMinimize,
+  onExpand,
+  onEndCall,
   isStreaming,
   isTyping,
   isPlayingVoice,
-  isSynthesizingVoice = false,
+  isSynthesizingVoice,
   currentVoiceSentence,
-  selectedVoice: _selectedVoice,
-  onChangeVoice: _onChangeVoice,
-  stopVoice,
   onInterrupt,
-  getVoiceVolume,
-  unlockAudio,
-  isListening = false,
-  isUserSpeaking = false,
-  isTranscribing = false,
-  isMuted: controlledMuted,
+  getVoiceBands,
+  getMicBands,
+  getMicVolume,
+  isListening,
+  isUserSpeaking,
+  isTranscribing,
+  isMuted,
   onToggleMute,
-  userTranscript = "",
-  micPermission = "prompt",
-  errorMessage = null,
+  userTranscript,
+  micPermission,
+  errorMessage,
   onRequestMicPermission,
   startListening,
-  stopListening,
   submitTranscript,
-  getMicVolume,
+  unlockAudio,
 }: PhoneCallModalProps) {
-  void _selectedVoice;
-  void _onChangeVoice;
-  const [internalMuted, setInternalMuted] = useState(false);
-  const isMuted = controlledMuted ?? internalMuted;
   const [showCaptions, setShowCaptions] = useState(true);
-  const [callDuration, setCallDuration] = useState(0);
-  const [callStatus, setCallStatus] = useState<"connecting" | "connected">("connecting");
+  const [hasSeenInterruptHint, setHasSeenInterruptHint] = useState(false);
 
-  const durationTimerRef = useRef<NodeJS.Timeout | null>(null);
-
-  // Manage call connection & timer lifecycle (mic start is owned by caller on user gesture)
-  useEffect(() => {
-    if (isOpen) {
-      unlockAudio?.();
-      setInternalMuted(false);
-      setCallDuration(0);
-      setCallStatus("connecting");
-
-      // Short connection ramp (300ms) to feel like a real phone call connecting
-      const connTimer = setTimeout(() => {
-        setCallStatus("connected");
-      }, 300);
-
-      // Start duration counter
-      durationTimerRef.current = setInterval(() => {
-        setCallDuration((prev) => prev + 1);
-      }, 1000);
-
-      return () => {
-        clearTimeout(connTimer);
-        if (durationTimerRef.current) clearInterval(durationTimerRef.current);
-      };
-    } else {
-      setCallDuration(0);
-      setCallStatus("connecting");
-      if (durationTimerRef.current) {
-        clearInterval(durationTimerRef.current);
-        durationTimerRef.current = null;
-      }
-      stopListening?.();
-      stopVoice();
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isOpen]);
-
-  // Format call duration MM:SS
-  const formatDuration = (totalSeconds: number): string => {
-    const mins = Math.floor(totalSeconds / 60);
-    const secs = totalSeconds % 60;
-    return `${mins.toString().padStart(2, "0")}:${secs.toString().padStart(2, "0")}`;
-  };
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const muteRingRef = useRef<HTMLSpanElement>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
 
   const isBusyResponding = isTyping || isStreaming || isSynthesizingVoice;
 
-  // Determine active aura visual state
-  let auraState: AuraState = "idle";
-  if (isPlayingVoice) {
+  // Derive 6-state Aura visualizer mode
+  let auraState: AuraState = "listening";
+  if (callStatus === "connecting") {
+    auraState = "connecting";
+  } else if (isMuted) {
+    auraState = "muted";
+  } else if (isPlayingVoice) {
     auraState = "speaking";
   } else if (isBusyResponding || isTranscribing) {
     auraState = "thinking";
-  } else if (isUserSpeaking || isListening) {
+  } else if (isUserSpeaking) {
+    auraState = "user-speaking";
+  } else {
     auraState = "listening";
   }
 
-  // Handle tap anywhere on background/aura to interrupt or wake mic
-  const handleTapToInterrupt = useCallback(() => {
-    unlockAudio?.();
-    if (isPlayingVoice || isBusyResponding) {
-      if (onInterrupt) {
-        onInterrupt();
-      } else {
-        stopVoice();
-      }
-    } else if (!isListening && !isMuted) {
-      startListening?.();
-    }
-  }, [unlockAudio, isPlayingVoice, isBusyResponding, onInterrupt, stopVoice, isListening, isMuted, startListening]);
+  // Human-readable lowercase call state label
+  const statusLabel =
+    callStatus === "connecting"
+      ? "calling…"
+      : isMuted
+      ? "muted"
+      : isPlayingVoice
+      ? "speaking"
+      : isTranscribing
+      ? "hearing you…"
+      : isBusyResponding
+      ? "thinking"
+      : isUserSpeaking
+      ? "listening"
+      : isListening
+      ? "listening"
+      : "paused";
 
-  const toggleMute = useCallback(() => {
-    if (onToggleMute) {
-      onToggleMute();
+  // Reset interrupt hint cleanly when ending a call, and auto-dismiss after first speaking turn
+  const handleEndCallClick = useCallback(() => {
+    setHasSeenInterruptHint(false);
+    onEndCall();
+  }, [onEndCall]);
+
+  useEffect(() => {
+    if (isOpen && isPlayingVoice && !hasSeenInterruptHint) {
+      const t = setTimeout(() => setHasSeenInterruptHint(true), 4200);
+      return () => clearTimeout(t);
+    }
+  }, [isOpen, isPlayingVoice, hasSeenInterruptHint]);
+
+  // Live hairline mic-level ring on Mute button (zero React re-renders; direct DOM transform)
+  useEffect(() => {
+    if (!isOpen || isMinimized || isMuted) {
+      if (muteRingRef.current) {
+        muteRingRef.current.style.opacity = "0";
+        muteRingRef.current.style.transform = "scale(1)";
+      }
       return;
     }
-    setInternalMuted((prev) => {
-      const next = !prev;
-      if (next) {
-        stopListening?.();
-      } else {
-        startListening?.();
-      }
-      return next;
-    });
-  }, [onToggleMute, startListening, stopListening]);
 
-  // Keyboard shortcuts: Escape to end call, Space to mute/unmute or interrupt
+    let rafId = 0;
+    let smoothed = 0;
+    const tick = () => {
+      const target = getMicVolume();
+      smoothed += (target - smoothed) * 0.25;
+      if (muteRingRef.current) {
+        const active = Math.max(0, Math.min(1, (smoothed - 0.04) * 1.4));
+        muteRingRef.current.style.opacity = active > 0.02 ? (active * 0.65).toFixed(3) : "0";
+        muteRingRef.current.style.transform = `scale(${(1 + active * 0.22).toFixed(3)})`;
+      }
+      rafId = requestAnimationFrame(tick);
+    };
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, [isOpen, isMinimized, isMuted, getMicVolume]);
+
+  // Focus management & Tab focus trap when full-screen dialog is active
   useEffect(() => {
-    if (!isOpen) return;
+    if (isOpen && !isMinimized) {
+      previousFocusRef.current = document.activeElement as HTMLElement | null;
+      const t = setTimeout(() => dialogRef.current?.focus(), 60);
+      return () => clearTimeout(t);
+    } else if (!isOpen && previousFocusRef.current) {
+      previousFocusRef.current.focus?.();
+      previousFocusRef.current = null;
+    }
+  }, [isOpen, isMinimized]);
+
+  // Single-fire tap handler on the AudioAura button
+  const handleOrbTap = useCallback(
+    (e?: React.MouseEvent) => {
+      e?.stopPropagation();
+      unlockAudio();
+      if (isPlayingVoice || isBusyResponding) {
+        setHasSeenInterruptHint(true);
+        onInterrupt();
+      } else if (!isListening && !isMuted) {
+        startListening();
+      }
+    },
+    [unlockAudio, isPlayingVoice, isBusyResponding, onInterrupt, isListening, isMuted, startListening]
+  );
+
+  // Keyboard shortcuts & Tab focus trap (safe against focused controls)
+  useEffect(() => {
+    if (!isOpen || isMinimized) return;
 
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
-        onClose();
-      } else if (e.key === " " && document.activeElement?.tagName !== "INPUT") {
+        onMinimize();
+        return;
+      }
+
+      // Focus trap inside modal dialog
+      if (e.key === "Tab" && dialogRef.current) {
+        const focusable = dialogRef.current.querySelectorAll<HTMLElement>(
+          'button:not([disabled]), [href], input:not([disabled]), [tabindex]:not([tabindex="-1"])'
+        );
+        if (focusable.length > 0) {
+          const first = focusable[0];
+          const last = focusable[focusable.length - 1];
+          if (e.shiftKey && document.activeElement === first) {
+            e.preventDefault();
+            last.focus();
+          } else if (!e.shiftKey && document.activeElement === last) {
+            e.preventDefault();
+            first.focus();
+          }
+        }
+        return;
+      }
+
+      const tag = document.activeElement?.tagName;
+      const isInteractive = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || tag === "BUTTON";
+
+      if (e.key === " " && !isInteractive) {
         e.preventDefault();
         if (isPlayingVoice || isBusyResponding) {
-          handleTapToInterrupt();
+          onInterrupt();
         } else {
-          toggleMute();
+          onToggleMute();
         }
-      } else if (e.key === "Enter" && isUserSpeaking && document.activeElement?.tagName !== "INPUT") {
+      } else if ((e.key === "m" || e.key === "M") && tag !== "INPUT" && tag !== "TEXTAREA") {
         e.preventDefault();
-        submitTranscript?.();
+        onToggleMute();
+      } else if ((e.key === "c" || e.key === "C") && tag !== "INPUT" && tag !== "TEXTAREA") {
+        e.preventDefault();
+        setShowCaptions((prev) => !prev);
+      } else if (e.key === "Enter" && isUserSpeaking && !isInteractive) {
+        e.preventDefault();
+        submitTranscript();
       }
     };
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [isOpen, onClose, isPlayingVoice, isBusyResponding, handleTapToInterrupt, toggleMute, isUserSpeaking, submitTranscript]);
+  }, [
+    isOpen,
+    isMinimized,
+    onMinimize,
+    isPlayingVoice,
+    isBusyResponding,
+    onInterrupt,
+    onToggleMute,
+    isUserSpeaking,
+    submitTranscript,
+  ]);
 
   if (!isOpen) return null;
 
+  // ── Minimized Active-Call Bar (sits cleanly over chat without dropping the call) ──
+  if (isMinimized) {
+    return (
+      <div
+        role="region"
+        aria-label="Active call with Satya"
+        className="animate-fade-in fixed left-1/2 top-[62px] z-40 w-[calc(100%-24px)] max-w-[440px] -translate-x-1/2 sm:top-[68px]"
+      >
+        <div className="flex items-center justify-between gap-2 rounded-full border border-her-call-border bg-her-call-bg/95 py-1.5 pl-4 pr-2 text-her-call-ink shadow-[0_12px_32px_rgba(24,19,17,0.34)] backdrop-blur-md">
+          <button
+            type="button"
+            onClick={onExpand}
+            className="flex min-h-[40px] min-w-0 flex-1 items-center gap-2.5 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-her-accent/50 rounded-full"
+            aria-label="Return to phone call with Satya"
+          >
+            <span
+              className={`h-2 w-2 shrink-0 rounded-full ${
+                isMuted
+                  ? "bg-her-call-muted/50"
+                  : isPlayingVoice
+                  ? "bg-her-call-accent-glow animate-pulse"
+                  : "bg-her-accent animate-breathe"
+              }`}
+            />
+            <span className="font-serif text-[14px] font-light tracking-[0.06em] text-her-call-ink">
+              Satya
+            </span>
+            <span className="font-mono text-[11px] tabular-nums text-her-call-muted">
+              {formatDuration(callDuration)}
+            </span>
+            <span className="truncate text-[11px] font-light text-her-call-accent-glow/90">
+              · {statusLabel}
+            </span>
+          </button>
+
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={onToggleMute}
+              aria-pressed={isMuted}
+              aria-label={isMuted ? "Unmute microphone" : "Mute microphone"}
+              className={`flex h-9 w-9 items-center justify-center rounded-full border transition-all active:scale-95 ${
+                isMuted
+                  ? "border-her-call-danger/50 bg-her-call-danger/20 text-[#F29B91]"
+                  : "border-her-call-border bg-her-call-surface text-her-call-ink/85 hover:bg-her-call-surface-hover"
+              }`}
+            >
+              {isMuted ? <MicOff className="h-4 w-4" strokeWidth={1.75} /> : <Mic className="h-4 w-4" strokeWidth={1.75} />}
+            </button>
+            <button
+              type="button"
+              onClick={handleEndCallClick}
+              aria-label="End call"
+              className="flex h-9 w-9 items-center justify-center rounded-full bg-her-call-danger text-her-call-ink transition-all hover:bg-her-call-danger-hover active:scale-95"
+            >
+              <PhoneOff className="h-4 w-4" strokeWidth={1.75} />
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // ── Full-Screen Nocturnal HER Phone Call Mode ──
   return (
     <div
-      className="fixed inset-0 z-50 flex flex-col justify-between bg-[#140F0D] text-[#F5EDE6] transition-opacity duration-300 overflow-hidden"
-      onClick={handleTapToInterrupt}
+      ref={dialogRef}
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="phone-call-title"
+      tabIndex={-1}
+      className="animate-call-overlay fixed inset-0 z-50 flex flex-col justify-between overflow-hidden bg-her-call-bg text-her-call-ink outline-none"
     >
-      {/* ── Ambient Warm Lighting Glow (inspired by Spike Jonze's HER) ── */}
-      <div className="pointer-events-none absolute inset-0 overflow-hidden">
-        <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[550px] h-[550px] rounded-full bg-gradient-to-tr from-[#C95D4A]/15 via-[#E68A6E]/10 to-transparent blur-[120px]" />
-        <div className="absolute top-10 left-1/2 -translate-x-1/2 w-[350px] h-[200px] rounded-full bg-[#B34332]/10 blur-[90px]" />
+      {/* Subtle Candlelit Ambient Backdrop (harmonized terracotta warmth, zero harsh glare) */}
+      <div className="pointer-events-none absolute inset-0 overflow-hidden" aria-hidden="true">
+        <div
+          className={`absolute left-1/2 top-[46%] h-[520px] w-[520px] -translate-x-1/2 -translate-y-1/2 rounded-full blur-[130px] transition-opacity duration-700 ${
+            isMuted
+              ? "bg-her-call-muted/10 opacity-40"
+              : isBusyResponding || isTranscribing
+              ? "bg-[#D48654]/14 opacity-90"
+              : "bg-her-accent/14 opacity-100"
+          }`}
+        />
+        <div className="absolute inset-0 bg-[radial-gradient(circle_at_center,transparent_38%,rgba(12,9,8,0.52)_100%)]" />
       </div>
 
-      {/* ── Top Call Header ── */}
-      <header
-        className="relative z-10 flex items-center justify-between px-5 pt-6 pb-2 sm:px-10 sm:pt-8"
-        onClick={(e) => e.stopPropagation()}
-      >
-        {/* Left: End call & return to chat */}
+      {/* ── Top Call Header (constrained width so desktop controls stay cohesive) ── */}
+      <header className="relative z-10 mx-auto flex w-full max-w-lg items-center justify-between px-5 pt-[max(1.5rem,env(safe-area-inset-top))] pb-2 sm:px-8 sm:pt-8">
+        {/* Left: Minimize back to chat (keeps call active) */}
         <button
           type="button"
-          onClick={onClose}
-          className="flex h-10 w-10 items-center justify-center rounded-full bg-white/5 border border-white/10 text-white/70 hover:bg-white/10 hover:text-white transition-all active:scale-95"
-          title="End call & return to chat (Esc)"
-          aria-label="End call and return to chat"
+          onClick={onMinimize}
+          className="flex h-11 w-11 items-center justify-center rounded-full border border-her-call-border bg-her-call-surface/75 text-her-call-ink/80 transition-all duration-200 hover:bg-her-call-surface-hover hover:text-her-call-ink active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-her-accent/50"
+          title="Minimize call to chat (Esc)"
+          aria-label="Minimize call to chat"
         >
-          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" className="h-5 w-5">
-            <path fillRule="evenodd" d="M12.79 5.23a.75.75 0 01-.02 1.06L8.832 10l3.938 3.71a.75.75 0 11-1.04 1.08l-4.5-4.25a.75.75 0 010-1.08l4.5-4.25a.75.75 0 011.06.02z" clipRule="evenodd" />
-          </svg>
+          <ChevronDown className="h-5 w-5" strokeWidth={1.6} />
         </button>
 
-        {/* Center: Contact Info & Call Status */}
+        {/* Center: Contact Identity & Live Status */}
         <div className="flex flex-col items-center text-center">
           <div className="flex items-center gap-2">
-            <h1 className="text-xl sm:text-2xl font-light tracking-[0.12em] text-white/95 font-serif">
-              Satyabhama
+            <span
+              className={`h-[7px] w-[7px] rounded-full transition-colors duration-300 ${
+                isMuted
+                  ? "bg-her-call-muted/50"
+                  : isPlayingVoice
+                  ? "bg-her-call-accent-glow animate-pulse"
+                  : "bg-her-accent animate-breathe"
+              }`}
+              aria-hidden="true"
+            />
+            <h1
+              id="phone-call-title"
+              className="font-serif text-[21px] font-light tracking-[0.12em] text-her-call-ink sm:text-[23px]"
+            >
+              Satya
             </h1>
-            <span className="flex h-2 w-2 rounded-full bg-[#E06D53] animate-pulse" />
           </div>
 
-          <div className="mt-1 flex items-center gap-2 text-xs font-light tracking-wider text-white/50">
+          <div
+            className="mt-1 flex items-center gap-2 text-[12px] font-light tracking-[0.06em] text-her-call-muted"
+            aria-live="polite"
+          >
             {callStatus === "connecting" ? (
-              <span className="text-[#E0856E] animate-pulse">calling…</span>
+              <span className="text-her-call-accent-glow animate-soft-pulse">calling…</span>
             ) : (
               <>
-                <span className="font-mono text-white/80">{formatDuration(callDuration)}</span>
-                <span>·</span>
-                <span className="text-[#E06D53]/90 font-medium">
-                  {isPlayingVoice
-                    ? "speaking"
-                    : isTranscribing
-                    ? "hearing you…"
-                    : isBusyResponding
-                    ? "thinking"
-                    : isMuted
-                    ? "muted"
-                    : isUserSpeaking
-                    ? "listening"
-                    : isListening
-                    ? "connected"
-                    : "tap to talk"}
+                <span className="font-mono tabular-nums text-her-call-ink/85">
+                  {formatDuration(callDuration)}
+                </span>
+                <span aria-hidden="true" className="opacity-45">
+                  ·
+                </span>
+                <span
+                  className={`font-normal transition-colors duration-300 ${
+                    isMuted
+                      ? "text-[#E69A90]"
+                      : isPlayingVoice || isUserSpeaking
+                      ? "text-her-call-accent-glow"
+                      : "text-her-call-muted"
+                  }`}
+                >
+                  {statusLabel}
                 </span>
               </>
             )}
           </div>
         </div>
 
-        {/* Right spacer keeps Satyabhama title centered */}
-        <div className="h-10 w-10" aria-hidden="true" />
+        {/* Right optical spacer keeps Satya dead-center */}
+        <div className="h-11 w-11" aria-hidden="true" />
       </header>
 
-      {/* ── Main Call Center: Luminous Breathing Audio Aura & Live Subtitles ── */}
-      <main className="relative z-10 flex flex-1 flex-col items-center justify-center px-6 py-2 overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden max-w-xl mx-auto w-full">
-        {/* Permission Request Needed Notice */}
+      {/* ── Main Center Stage: AudioAura & Live Subtitles ── */}
+      <main className="relative z-10 mx-auto flex w-full max-w-lg flex-1 flex-col items-center justify-center px-6 py-2">
+        {/* Mic Permission Prompt */}
         {micPermission === "prompt" && (
-          <div
-            className="mb-4 max-w-sm rounded-2xl bg-white/10 border border-white/15 p-4 text-center backdrop-blur-md animate-fade-in"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <p className="font-medium text-sm text-[#F0947D]">Microphone Access Needed</p>
-            <p className="text-xs text-white/70 mt-1">
-              Tap below so Satya can hear your voice on the call.
+          <div className="animate-fade-in mb-4 max-w-sm rounded-2xl border border-her-call-border bg-her-call-surface/90 p-4 text-center backdrop-blur-md">
+            <p className="text-[13px] font-medium text-her-call-ink">microphone access needed</p>
+            <p className="mt-1 text-[12px] font-light text-her-call-muted">
+              allow your mic so satya can hear you on the call.
             </p>
             <button
               type="button"
-              onClick={async (e) => {
-                e.stopPropagation();
-                const ok = await onRequestMicPermission?.();
-                if (ok) startListening?.();
+              onClick={async () => {
+                const ok = await onRequestMicPermission();
+                if (ok) startListening();
               }}
-              className="mt-3 inline-flex items-center gap-2 rounded-full bg-[#C95D4A] px-5 py-2 text-xs font-medium text-white shadow-lg hover:bg-[#B34332] active:scale-95 transition-all"
+              className="mt-3 inline-flex min-h-[40px] items-center gap-2 rounded-full bg-her-accent px-5 py-2 text-[12px] font-normal tracking-[0.04em] text-her-call-ink transition-all hover:bg-her-accent-hover active:scale-95"
             >
-              🎙️ Allow Microphone
+              <Mic className="h-3.5 w-3.5" strokeWidth={1.75} />
+              allow microphone
             </button>
           </div>
         )}
 
-        {/* Permission Blocked Notice */}
+        {/* Mic Permission Denied */}
         {micPermission === "denied" && (
-          <div
-            className="mb-4 max-w-sm rounded-2xl bg-rose-950/40 border border-rose-500/30 p-4 text-center text-xs text-rose-200 backdrop-blur-md animate-fade-in"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <p className="font-semibold text-rose-200">Microphone Blocked</p>
-            <p className="text-[11px] text-rose-300/80 mt-1">
-              Please allow microphone access in your browser address bar to speak on the call.
+          <div className="animate-fade-in mb-4 max-w-sm rounded-2xl border border-her-call-danger/35 bg-[#2A1816]/90 p-4 text-center backdrop-blur-md">
+            <p className="text-[13px] font-medium text-[#F5B7AE]">microphone blocked</p>
+            <p className="mt-1 text-[12px] font-light text-[#E6C5BF]">
+              allow microphone access in your browser bar to speak on the call.
             </p>
-            {onRequestMicPermission && (
-              <button
-                type="button"
-                onClick={() => onRequestMicPermission()}
-                className="mt-2.5 inline-flex items-center gap-1.5 rounded-full bg-white/10 px-3.5 py-1.5 text-xs text-white hover:bg-white/20 transition-all"
-              >
-                🎙️ Request Access Again
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={() => onRequestMicPermission()}
+              className="mt-3 inline-flex min-h-[38px] items-center gap-1.5 rounded-full border border-her-call-border bg-her-call-surface px-4 py-1.5 text-[12px] text-her-call-ink transition-all hover:bg-her-call-surface-hover"
+            >
+              <Mic className="h-3.5 w-3.5" strokeWidth={1.75} />
+              try again
+            </button>
           </div>
         )}
 
-        {/* Error notice (mic unsupported / STT failure) */}
+        {/* Transient Error Notice (STT / TTS recovery) */}
         {errorMessage && micPermission !== "denied" && (
           <div
             role="alert"
-            className="mb-4 max-w-sm rounded-2xl bg-rose-950/40 border border-rose-500/30 px-4 py-3 text-center text-xs text-rose-200 backdrop-blur-md"
-            onClick={(e) => e.stopPropagation()}
+            className="animate-fade-in mb-3 flex max-w-sm items-center gap-2 rounded-full border border-her-call-danger/35 bg-[#2A1816]/85 px-4 py-2 text-[12px] font-light text-[#F2BEB6] backdrop-blur-md"
           >
-            <p className="text-[11px] text-rose-200/90">{errorMessage}</p>
+            <AlertCircle className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+            <span>{errorMessage}</span>
           </div>
         )}
 
-        {/* The Iconic Breathing Audio Aura */}
-        <div
-          className="relative my-2 sm:my-4 cursor-pointer active:scale-95 transition-transform duration-300"
-          onClick={handleTapToInterrupt}
-          title="Tap to speak or interrupt"
+        {/* Accessible Interactive AudioAura Button (single-fire tap, zero bubble bug) */}
+        <button
+          type="button"
+          onClick={handleOrbTap}
+          aria-label={
+            isPlayingVoice || isBusyResponding
+              ? "Tap to interrupt Satya"
+              : isMuted
+              ? "Microphone is muted"
+              : "Audio presence orb — tap to speak"
+          }
+          className="group relative my-1 flex items-center justify-center rounded-full transition-transform duration-300 active:scale-[0.97] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-her-accent/45"
         >
           <AudioAura
             state={auraState}
-            getAudioVolume={getVoiceVolume}
-            getMicVolume={getMicVolume || (() => 0.15)}
-            size={280}
+            getAudioBands={getVoiceBands}
+            getMicBands={getMicBands}
+            size={296}
           />
-        </div>
+          {isPlayingVoice && !hasSeenInterruptHint && (
+            <span className="animate-fade-in pointer-events-none absolute -bottom-1 rounded-full border border-her-call-border bg-her-call-surface/85 px-3 py-1 text-[11px] font-light tracking-[0.04em] text-her-call-muted backdrop-blur-sm">
+              tap orb to interrupt
+            </span>
+          )}
+        </button>
 
-        {/* Live Subtitles / Spoken Captions */}
-        {showCaptions && (
-          <div className="mt-3 min-h-[90px] max-w-md w-full text-center flex flex-col items-center justify-center px-4">
-            {isPlayingVoice ? (
-              <p className="text-base sm:text-lg font-light text-white/95 leading-relaxed italic font-serif">
+        {/* Live Captions / Quiet State Area */}
+        <div
+          aria-live="polite"
+          className="mt-4 flex min-h-[96px] w-full max-w-md flex-col items-center justify-center px-4 text-center"
+        >
+          {showCaptions ? (
+            isPlayingVoice && currentVoiceSentence ? (
+              <p
+                key={currentVoiceSentence}
+                className="animate-caption-in font-serif text-[18px] font-light italic leading-[1.6] text-her-call-ink/95 sm:text-[20px]"
+              >
                 “{currentVoiceSentence}”
               </p>
             ) : isTranscribing ? (
-              <p className="text-sm sm:text-base font-light text-[#F2B5A5]/80 leading-relaxed animate-pulse">
-                transcribing what you said…
+              <p
+                key="transcribing"
+                className="animate-caption-in text-[13px] font-light tracking-[0.04em] text-her-call-accent-glow/90 animate-soft-pulse"
+              >
+                hearing you…
               </p>
             ) : isBusyResponding ? (
-              <div className="flex flex-col items-center gap-1.5">
+              <div key="thinking" className="animate-caption-in flex flex-col items-center gap-2">
                 {userTranscript && (
-                  <p className="text-xs sm:text-sm font-light text-white/45 leading-relaxed">
+                  <p className="max-w-sm text-[13px] font-light leading-relaxed text-her-call-muted/80">
                     “{userTranscript}”
                   </p>
                 )}
-                <p className="text-xs sm:text-sm font-light text-[#E0856E]/80 tracking-wide animate-pulse">
+                <p className="text-[12.5px] font-light tracking-[0.06em] text-her-call-accent-glow/90 animate-soft-pulse">
                   thinking…
                 </p>
               </div>
             ) : isUserSpeaking ? (
-              <div className="flex flex-col items-center gap-2">
-                <p className="text-base sm:text-lg font-normal text-[#F2B5A5] leading-relaxed animate-pulse">
+              <div key="user-speaking" className="animate-caption-in flex flex-col items-center gap-2.5">
+                <p className="text-[15px] font-light tracking-[0.03em] text-her-call-ink/90">
                   listening to you…
                 </p>
                 <button
                   type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    submitTranscript?.();
-                  }}
-                  className="rounded-full bg-[#C95D4A]/80 hover:bg-[#C95D4A] px-3.5 py-1 text-[11px] text-white/90 shadow transition-all active:scale-95"
+                  onClick={submitTranscript}
+                  className="rounded-full border border-her-accent/45 bg-her-accent/20 px-4 py-1 text-[11.5px] font-normal tracking-[0.05em] text-her-call-ink transition-all hover:bg-her-accent/35 active:scale-95"
                 >
-                  Send ↵
+                  send now
                 </button>
               </div>
-            ) : isListening && !isMuted ? (
-              <p className="text-xs sm:text-sm font-light text-white/40 tracking-wide">
-                speak freely · listening
-              </p>
             ) : isMuted ? (
-              <p className="text-xs sm:text-sm font-light text-rose-300/60 tracking-wide">
-                microphone muted · tap unmute below
+              <p key="muted" className="animate-caption-in text-[13px] font-light tracking-[0.04em] text-[#E69A90]">
+                microphone muted
+              </p>
+            ) : isListening ? (
+              <p key="listening" className="animate-caption-in text-[13px] font-light tracking-[0.05em] text-her-call-muted">
+                speak freely
               </p>
             ) : (
-              <div
-                onClick={(e) => {
-                  e.stopPropagation();
-                  startListening?.();
-                }}
-                className="cursor-pointer group flex flex-col items-center gap-1"
+              <button
+                type="button"
+                onClick={startListening}
+                className="text-[13px] font-light tracking-[0.04em] text-her-call-muted transition-colors hover:text-her-call-ink"
               >
-                <p className="text-xs sm:text-sm font-light text-white/50 tracking-wide group-hover:text-white/80 transition-colors">
-                  listening paused · tap to speak
-                </p>
-              </div>
-            )}
-          </div>
-        )}
+                paused · tap to resume
+              </button>
+            )
+          ) : (
+            <p className="text-[12px] font-light tracking-[0.08em] text-her-call-muted/70">
+              {isMuted ? "microphone muted" : isPlayingVoice ? "speaking" : statusLabel}
+            </p>
+          )}
+        </div>
       </main>
 
-      {/* ── Call Controls Bar (Phone Call Keypad Grid) ── */}
-      <footer
-        className="relative z-10 flex flex-col items-center px-6 pb-8 pt-3 max-w-md mx-auto w-full"
-        onClick={(e) => e.stopPropagation()}
-      >
-        {/* Circular Action Buttons */}
-        <div className="flex items-center justify-center gap-7 sm:gap-9 mb-4">
-          {/* 1. Mute Button */}
+      {/* ── Bottom Call Dock (clean utility pair + safely separated End Call) ── */}
+      <footer className="relative z-10 mx-auto flex w-full max-w-md flex-col items-center px-6 pt-2 pb-[max(2rem,env(safe-area-inset-bottom))]">
+        {/* Secondary Utility Controls */}
+        <div className="flex items-center justify-center gap-10">
+          {/* Mute / Unmute */}
           <button
             type="button"
-            onClick={toggleMute}
-            className={`flex flex-col items-center gap-1.5 transition-all active:scale-90 ${
-              isMuted ? "text-rose-400" : "text-white/75 hover:text-white"
-            }`}
-            title={isMuted ? "Unmute microphone (Space)" : "Mute microphone (Space)"}
+            onClick={onToggleMute}
+            aria-pressed={isMuted}
+            title={isMuted ? "Unmute microphone (M)" : "Mute microphone (M)"}
+            className="group flex flex-col items-center gap-2 focus-visible:outline-none"
           >
-            <div
-              className={`flex h-13 w-13 items-center justify-center rounded-full border transition-all ${
-                isMuted
-                  ? "bg-rose-500/20 border-rose-500/40 text-rose-400 ring-4 ring-rose-500/10"
-                  : "bg-white/10 border-white/15 hover:bg-white/15"
+            <div className="relative flex h-14 w-14 items-center justify-center">
+              {/* Subtle reactive mic-level hairline ring while unmuted */}
+              <span
+                ref={muteRingRef}
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-0 rounded-full border border-her-accent/70 opacity-0 transition-opacity duration-100"
+              />
+              <div
+                className={`relative flex h-14 w-14 items-center justify-center rounded-full border transition-all duration-200 group-active:scale-92 group-focus-visible:ring-2 group-focus-visible:ring-her-accent/60 ${
+                  isMuted
+                    ? "border-her-call-danger/55 bg-her-call-danger/22 text-[#F5A89E] shadow-[0_0_0_4px_rgba(200,64,50,0.12)]"
+                    : "border-her-call-border bg-her-call-surface/90 text-her-call-ink/90 group-hover:bg-her-call-surface-hover group-hover:text-her-call-ink"
+                }`}
+              >
+                {isMuted ? (
+                  <MicOff className="h-5 w-5" strokeWidth={1.75} />
+                ) : (
+                  <Mic className="h-5 w-5" strokeWidth={1.75} />
+                )}
+              </div>
+            </div>
+            <span
+              className={`text-[11.5px] font-light tracking-[0.06em] transition-colors ${
+                isMuted ? "text-[#F0A49A]" : "text-her-call-muted group-hover:text-her-call-ink"
               }`}
             >
-              {isMuted ? (
-                <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" className="h-5 w-5">
-                  <path d="M10 2a3 3 0 00-3 3v4.293l4.854 4.853A3 3 0 0013 9.293V5a3 3 0 00-3-3zM4.22 3.22a.75.75 0 00-1.06 1.06l13.5 13.5a.75.75 0 101.06-1.06L4.22 3.22zM8.5 13.793l1.5 1.5V17h-2a.75.75 0 000 1.5h4a.75.75 0 000-1.5h-2v-1.707l.793-.793A4.5 4.5 0 015.5 10a.75.75 0 00-1.5 0 6 6 0 005.25 5.95v-2.157z" />
-                </svg>
-              ) : (
-                <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" className="h-5 w-5">
-                  <path d="M10 2a3 3 0 00-3 3v5a3 3 0 006 0V5a3 3 0 00-3-3z" />
-                  <path d="M5.5 9.5a.75.75 0 00-1.5 0 6 6 0 005.25 5.95V17h-2a.75.75 0 000 1.5h5.5a.75.75 0 000-1.5h-2v-1.55A6 6 0 0016 9.5a.75.75 0 00-1.5 0 4.5 4.5 0 01-9 0z" />
-                </svg>
-              )}
-            </div>
-            <span className="text-[11px] font-light tracking-wider opacity-75">
               {isMuted ? "unmute" : "mute"}
             </span>
           </button>
 
-          {/* 2. Live Captions (CC) toggle */}
+          {/* Captions Toggle */}
           <button
             type="button"
             onClick={() => setShowCaptions((prev) => !prev)}
-            className={`flex flex-col items-center gap-1.5 transition-all active:scale-90 ${
-              showCaptions ? "text-white/90" : "text-white/40 hover:text-white/70"
-            }`}
-            title="Toggle live captions"
+            aria-pressed={showCaptions}
+            title={showCaptions ? "Hide live captions (C)" : "Show live captions (C)"}
+            className="group flex flex-col items-center gap-2 focus-visible:outline-none"
           >
             <div
-              className={`flex h-13 w-13 items-center justify-center rounded-full border transition-all ${
+              className={`flex h-14 w-14 items-center justify-center rounded-full border transition-all duration-200 group-active:scale-92 group-focus-visible:ring-2 group-focus-visible:ring-her-accent/60 ${
                 showCaptions
-                  ? "bg-white/20 border-white/30 text-white"
-                  : "bg-white/5 border-white/10 text-white/40 hover:bg-white/10"
+                  ? "border-her-accent/50 bg-her-accent/18 text-her-call-ink shadow-[0_0_0_3px_rgba(201,110,90,0.1)]"
+                  : "border-her-call-border bg-her-call-surface/60 text-her-call-muted group-hover:bg-her-call-surface-hover group-hover:text-her-call-ink"
               }`}
             >
-              <span className="text-xs font-bold tracking-tight">CC</span>
+              {showCaptions ? (
+                <Captions className="h-5 w-5" strokeWidth={1.75} />
+              ) : (
+                <CaptionsOff className="h-5 w-5" strokeWidth={1.75} />
+              )}
             </div>
-            <span className="text-[11px] font-light tracking-wider opacity-75">
+            <span
+              className={`text-[11.5px] font-light tracking-[0.06em] transition-colors ${
+                showCaptions ? "text-her-call-ink/90" : "text-her-call-muted group-hover:text-her-call-ink"
+              }`}
+            >
               captions
             </span>
           </button>
         </div>
 
-        {/* ── Prominent Circular Red End Call Button ── */}
-        <div className="mt-2 flex flex-col items-center">
+        {/* Safely Separated Destructive End Call Action */}
+        <div className="mt-7 flex flex-col items-center">
           <button
             type="button"
-            onClick={onClose}
-            className="group flex h-16 w-16 items-center justify-center rounded-full bg-[#D1392B] hover:bg-[#BA2F22] text-white shadow-2xl shadow-[#D1392B]/40 ring-4 ring-[#D1392B]/20 active:scale-95 transition-all duration-200"
-            title="End phone call (Esc)"
+            onClick={handleEndCallClick}
             aria-label="End call"
+            title="End phone call"
+            className="group flex h-16 w-16 items-center justify-center rounded-full bg-her-call-danger text-her-call-ink shadow-[0_10px_28px_rgba(200,64,50,0.34)] ring-4 ring-her-call-danger/18 transition-all duration-200 hover:bg-her-call-danger-hover active:scale-94 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-her-call-ink/70"
           >
-            {/* Phone receiver handset facing downwards (hangup) */}
-            <svg
-              xmlns="http://www.w3.org/2000/svg"
-              viewBox="0 0 24 24"
-              fill="currentColor"
-              className="h-7 w-7 transition-transform group-hover:scale-105"
-            >
-              <path d="M4.5 4.5a3 3 0 00-3 3v1a16.5 16.5 0 0016.5 16.5h1a3 3 0 003-3v-3.5a1.5 1.5 0 00-1.12-1.455l-4.5-1.125a1.5 1.5 0 00-1.59.575l-1.42 1.893a12.036 12.036 0 01-5.773-5.773l1.893-1.42a1.5 1.5 0 00.575-1.59l-1.125-4.5A1.5 1.5 0 007.5 4.5H4.5z" />
-            </svg>
+            <PhoneOff
+              className="h-6 w-6 transition-transform duration-200 group-hover:scale-105"
+              strokeWidth={1.85}
+            />
           </button>
-          <span className="mt-2 text-[11px] font-light tracking-widest uppercase text-white/40">
-            End Call
+          <span className="mt-2 text-[11px] font-light tracking-[0.08em] text-her-call-muted">
+            end call
           </span>
         </div>
       </footer>

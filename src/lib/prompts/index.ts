@@ -128,9 +128,9 @@ export function buildSystemPrompt(options: PromptOptions = {}): string {
   const timeView = formatLocalTimeView(new Date(), options.userTimezone);
   const timeBlock = buildCurrentTimePromptBlock(timeView);
 
-  // Live Phone Call fast path: lean speech-focused system prompt (~3x fewer prefill tokens)
-  // preserves full Satya identity, live internal mind attunement, rapport, cross-chat memory,
-  // and mode warmth without text-chat formatting walls that add latency and robotic essay habits.
+  // Live Phone Call fast path: static-first ordering preserves provider KV prefix caching
+  // across multi-turn calls (moving minute-ticking timeBlock & per-turn mind/continuity to the tail)
+  // with zero compromise on Satya's identity, rapport, memory, or internal mind depth.
   if (options.callMode) {
     const callMindPrompt =
       options.internalMindContext ??
@@ -143,10 +143,13 @@ export function buildSystemPrompt(options: PromptOptions = {}): string {
       );
 
     const callLayers: string[] = [
-      timeBlock,
       PERSONA,
+      `LIVE PHONE CALL MODE (ACTIVE RIGHT NOW):
+- You are Satyabhama ("Satya") on a live voice phone call with someone close to you. Everything you output is spoken out loud immediately.
+- Keep replies crisp, warm, and natural: 1–2 short spoken sentences (under ~30 words unless they explicitly ask for a longer explanation).
+- NEVER output markdown, bullet points, code blocks, URLs, emojis, or stage directions (*laughs*, [whispering]).
+- Use natural spoken rhythm, everyday contractions, and genuine emotional warmth.`,
       buildRapportContext(options.rapportLevel ?? 0),
-      callMindPrompt,
     ];
 
     if (options.memoryContext) {
@@ -160,22 +163,18 @@ export function buildSystemPrompt(options: PromptOptions = {}): string {
       callLayers.push(`EARLIER IN THIS CONVERSATION:\n${options.conversationSummary}`);
     }
 
-    if (options.continuityContext) {
-      callLayers.push(options.continuityContext);
-    }
-
     const modeOverlay = options.mode ? MODE_OVERLAYS[options.mode] : "";
     if (modeOverlay) {
       callLayers.push(modeOverlay);
     }
 
-    callLayers.push(
-      `LIVE PHONE CALL MODE (ACTIVE RIGHT NOW):
-- You are Satyabhama ("Satya") on a live voice phone call with someone close to you. Everything you output is spoken out loud immediately.
-- Keep replies crisp, warm, and natural: 1–2 short spoken sentences (under ~30 words unless they explicitly ask for a longer explanation).
-- NEVER output markdown, bullet points, code blocks, URLs, emojis, or stage directions (*laughs*, [whispering]).
-- Use natural spoken rhythm, everyday contractions, and genuine emotional warmth.`
-    );
+    // Dynamic per-turn / time-varying layers placed last so static prefix stays KV-cached
+    callLayers.push(timeBlock);
+    callLayers.push(callMindPrompt);
+
+    if (options.continuityContext) {
+      callLayers.push(options.continuityContext);
+    }
 
     return callLayers.join("\n\n");
   }
@@ -234,17 +233,6 @@ export function buildSystemPrompt(options: PromptOptions = {}): string {
   const modeOverlay = options.mode ? MODE_OVERLAYS[options.mode] : "";
   if (modeOverlay) {
     layers.push(modeOverlay);
-  }
-
-  // Live Phone Call overlay — keep spoken responses crisp, natural, and markdown-free
-  if (options.callMode) {
-    layers.push(
-      `LIVE PHONE CALL MODE (ACTIVE RIGHT NOW):
-- You are on a real-time voice call. Everything you output is spoken out loud immediately.
-- Keep replies crisp and natural: 1–2 short spoken sentences (under ~35 words unless they ask for a detailed explanation).
-- NEVER output markdown, bullet points, code blocks, URLs, emojis, or stage directions (*laughs*, [whispering]).
-- Use natural spoken rhythm and contractions so it flows effortlessly in audio.`
-    );
   }
 
   // Personality stability anchor (Step 21 Part G) — always last

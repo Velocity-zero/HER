@@ -73,58 +73,92 @@ async function setupChatMocks(page: Page, options?: { denyMic?: boolean }) {
   await page.route(/\/api\/interaction(\/|\?|$)/, (route) =>
     route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ interactionContext: null }) })
   );
-  await page.route(/\/api\/tts(\?|$)/, (route) =>
-    route.fulfill({ status: 200, contentType: "audio/mpeg", body: Buffer.alloc(0) })
-  );
+  await page.route(/\/api\/tts(\?|$)/, (route) => {
+    if (route.request().method() === "GET") {
+      return route.fulfill({ status: 204, body: "" });
+    }
+    return route.fulfill({ status: 200, contentType: "audio/mpeg", body: Buffer.alloc(0) });
+  });
 }
 
-/** Navigate to /chat and wait for React client hydration + AuthProvider settle. */
+/** Navigate to / and wait for React client hydration + AuthProvider settle. */
 async function gotoChatReady(page: Page) {
-  await page.goto("/chat", { waitUntil: "networkidle" });
+  await page.goto("/", { waitUntil: "networkidle" });
   // Header renders "Sign in" only after client hydration & AuthProvider loading=false
   await expect(page.locator("header").getByRole("button", { name: "Sign in" })).toBeVisible();
 }
 
 test.describe("Satyabhama (HER) End-to-End Application Suite", () => {
-  test("1. Landing page renders Satyabhama identity and navigates cleanly to /chat", async ({ page }) => {
+  test("1. Root '/' loads Satya chat directly, '/chat' redirects cleanly, and VAD assets stay lazy", async ({ page }) => {
     const pageErrors: string[] = [];
+    const vadRequests: string[] = [];
     page.on("pageerror", (err) => pageErrors.push(err.message));
+    page.on("request", (req) => {
+      if (req.url().includes("/vad/")) vadRequests.push(req.url());
+    });
 
     await setupChatMocks(page);
-    await page.goto("/", { waitUntil: "networkidle" });
-    await expect(page.getByRole("heading", { name: "Satyabhama" })).toBeVisible();
-    const cta = page.getByRole("link", { name: /say something/i });
-    await expect(cta).toBeVisible();
 
-    await Promise.all([
-      page.waitForURL(/\/chat$/),
-      cta.click(),
-    ]);
+    // Legacy /chat?c=demo123 redirects cleanly to /?c=demo123
+    await page.goto("/chat?c=demo123", { waitUntil: "networkidle" });
+    expect(new URL(page.url()).pathname).toBe("/");
+    expect(new URL(page.url()).searchParams.get("c")).toBe("demo123");
+
+    // Root / loads Chat directly with minimal EmptyState (no landing page, no ModeSelector, no starter chips, no ImageStudio)
+    await gotoChatReady(page);
     await expect(page.locator("header").getByText("Satya")).toBeVisible();
     await expect(page.getByPlaceholder("talk to me…")).toBeVisible();
-    // P1: Single call entry point (header only, no duplicate in composer)
+    // Single call entry point (header only)
     await expect(page.getByRole("button", { name: /call satya/i })).toHaveCount(1);
-    // P1: No double greeting on fresh chat (EmptyState renders greeting without duplicate bubble)
+    // Clean EmptyState: zero message bubbles, zero starter chips, zero ModeSelector pills, zero ImageStudio button
     await expect(page.locator('[id^="msg-"]')).toHaveCount(0);
+    await expect(page.locator('[aria-label^="Start conversation:"]')).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "playful", exact: true })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Open image studio" })).toHaveCount(0);
+    // Silero VAD WASM/ONNX must NOT load until Phone Call Mode opens
+    expect(vadRequests).toEqual([]);
     expect(pageErrors).toEqual([]);
   });
 
-  test("2. Starter chips prefill composer and conversation modes switch", async ({ page }) => {
+  test("2. Natural in-chat image generation is non-blocking and shows clean Save-only image UI", async ({ page }) => {
     await setupChatMocks(page);
+
+    await page.route(/\/api\/imagine(\?|$)/, async (route) => {
+      await new Promise((r) => setTimeout(r, 1200));
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          image: TINY_PNG_DATA_URL,
+          revisedPrompt: "Warm golden hour sunset over quiet ocean waves",
+        }),
+      });
+    });
+
+    await page.route(/\/api\/chat(\?|$)/, async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "text/plain; charset=utf-8",
+        body: "still talking to you while that renders!",
+      });
+    });
+
     await gotoChatReady(page);
+    const composer = page.getByPlaceholder("talk to me…");
+    await composer.fill("draw me a warm sunset over ocean waves");
+    await composer.press("Enter");
 
-    // Conversation mode pills visible on load
-    const playfulBtn = page.getByRole("button", { name: "playful", exact: true });
-    await expect(playfulBtn).toBeVisible();
-    await playfulBtn.click();
-    await expect(playfulBtn).toHaveAttribute("data-active", "true");
+    // Non-blocking generating placeholder appears while composer remains immediately usable
+    await expect(page.getByRole("status", { name: "Generating image" })).toBeVisible();
+    await composer.fill("hey are you still here?");
+    await composer.press("Enter");
+    await expect(page.getByText("still talking to you while that renders!")).toBeVisible();
 
-    // Starter suggestion chip prefills the composer
-    const firstChip = page.locator('[aria-label^="Start conversation:"]').first();
-    await expect(firstChip).toBeVisible();
-    const chipText = (await firstChip.textContent())?.trim() || "";
-    await firstChip.click();
-    await expect(page.getByPlaceholder("talk to me…")).toHaveValue(chipText);
+    // Generated image lands with clean Save-only UI (no Edit / Copy / Reuse clutter)
+    await expect(page.getByAltText("Generated image")).toBeVisible({ timeout: 5000 });
+    await expect(page.getByRole("button", { name: "Save image" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Edit this image" })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Copy image prompt" })).toHaveCount(0);
   });
 
   test("3. Streaming short & normal chat replies render immediately and persist across reload", async ({ page }) => {
@@ -244,49 +278,83 @@ test.describe("Satyabhama (HER) End-to-End Application Suite", () => {
     await expect(userRow.getByText("edited")).toBeVisible();
 
     // Hover edited user message -> soft-delete it -> shows tombstone
+    await page.mouse.move(0, 0);
     await userRow.hover();
     await userRow.getByRole("button", { name: "Delete message" }).click();
     await expect(userRow.getByText("message deleted")).toBeVisible();
   });
 
-  test("6. Phone call modal opens, connects with single Satya voice, mutes, toggles captions, and stops mic tracks on hangup", async ({ page }) => {
+  test("6. Phone call modal warms TTS, toggles mute/captions, minimizes without dropping mic, and stops tracks on hangup", async ({ page }) => {
     await setupChatMocks(page);
+    let warmupSeen = false;
+    await page.route(/\/api\/tts(\?|$)/, (route) => {
+      if (route.request().method() === "GET" && route.request().url().includes("warmup=1")) {
+        warmupSeen = true;
+        return route.fulfill({ status: 204, body: "" });
+      }
+      return route.fulfill({ status: 200, contentType: "audio/mpeg", body: Buffer.alloc(0) });
+    });
+
     await gotoChatReady(page);
 
     // Open call from header
     await page.locator("header").getByRole("button", { name: /call satya/i }).click();
 
-    // Modal visible with Satyabhama identity, transitions from calling… -> connected with timer
-    await expect(page.getByRole("heading", { name: "Satyabhama" })).toBeVisible();
-    const hangupBtn = page.getByTitle("End phone call (Esc)");
+    // Accessible full-screen nocturnal call dialog with Satya identity + live timer
+    const dialog = page.getByRole("dialog", { name: "Satya" });
+    await expect(dialog).toBeVisible();
+    await expect(dialog).toHaveAttribute("aria-modal", "true");
+    const hangupBtn = dialog.getByRole("button", { name: "End call" });
     await expect(hangupBtn).toBeVisible();
-    await expect(page.getByText("00:00").or(page.getByText("00:01"))).toBeVisible({ timeout: 3000 });
+    await expect(dialog.getByText("00:00").or(dialog.getByText("00:01"))).toBeVisible({ timeout: 3000 });
+    await expect.poll(() => warmupSeen, { timeout: 3000 }).toBe(true);
 
-    // Single signature voice: no multi-voice switcher clutter in call UI
-    await expect(page.getByRole("button", { name: /^voice$/i })).toHaveCount(0);
+    // Ruthlessly minimal call UI: no voice picker or mode switcher bloat
+    await expect(dialog.getByRole("button", { name: /^voice$/i })).toHaveCount(0);
 
-    // Mute toggles UI and stops listening cleanly
-    const muteBtn = page.getByRole("button", { name: /^mute$/i });
+    // Mute toggles aria-pressed and muted feedback cleanly
+    const muteBtn = dialog.getByRole("button", { name: /^mute$/i });
+    await expect(muteBtn).toHaveAttribute("aria-pressed", "false");
     await muteBtn.click();
-    await expect(page.getByRole("button", { name: /^unmute$/i })).toBeVisible();
+    const unmuteBtn = dialog.getByRole("button", { name: /^unmute$/i });
+    await expect(unmuteBtn).toBeVisible();
+    await expect(unmuteBtn).toHaveAttribute("aria-pressed", "true");
+    await unmuteBtn.click();
+    await expect(muteBtn).toHaveAttribute("aria-pressed", "false");
 
-    // Toggle captions off & on
-    const ccBtn = page.getByRole("button", { name: /captions/i });
-    const captionParagraph = page.locator("main p").first();
-    await expect(captionParagraph).toBeVisible();
+    // Toggle captions off & on cleanly (aria-pressed updates, no empty void)
+    const ccBtn = dialog.getByRole("button", { name: /captions/i });
+    await expect(ccBtn).toHaveAttribute("aria-pressed", "true");
     await ccBtn.click();
-    await expect(captionParagraph).toBeHidden();
+    await expect(ccBtn).toHaveAttribute("aria-pressed", "false");
     await ccBtn.click();
-    await expect(captionParagraph).toBeVisible();
+    await expect(ccBtn).toHaveAttribute("aria-pressed", "true");
 
-    // End call -> modal closes and mic track was stopped
+    // Minimize via top-left ChevronDown (or Escape) -> floating active-call pill over chat without stopping active mic
+    const stoppedBeforeMinimize = await page.evaluate(
+      () => (window as unknown as { __herStoppedTracks: string[] }).__herStoppedTracks.length
+    );
+    await dialog.getByRole("button", { name: "Minimize call to chat" }).click();
+    const miniBar = page.getByRole("region", { name: "Active call with Satya" });
+    await expect(miniBar).toBeVisible();
+    await expect(dialog).toBeHidden();
+    const stoppedWhileMinimized = await page.evaluate(
+      () => (window as unknown as { __herStoppedTracks: string[] }).__herStoppedTracks.length
+    );
+    expect(stoppedWhileMinimized).toBe(stoppedBeforeMinimize);
+
+    // Expand back to full-screen call
+    await miniBar.getByRole("button", { name: "Return to phone call with Satya" }).click();
+    await expect(dialog).toBeVisible();
+
+    // End call -> modal closes and active mic track is stopped
     await hangupBtn.click();
-    await expect(hangupBtn).toBeHidden();
+    await expect(dialog).toBeHidden();
 
     const stoppedCount = await page.evaluate(
       () => (window as unknown as { __herStoppedTracks: string[] }).__herStoppedTracks.length
     );
-    expect(stoppedCount).toBeGreaterThan(0);
+    expect(stoppedCount).toBeGreaterThan(stoppedBeforeMinimize);
   });
 
   test("7. Phone call surfaces microphone denied notice when mic permission is blocked", async ({ page }) => {
@@ -294,40 +362,16 @@ test.describe("Satyabhama (HER) End-to-End Application Suite", () => {
     await gotoChatReady(page);
 
     await page.locator("header").getByRole("button", { name: /call/i }).click();
-    await expect(page.getByText("Microphone Blocked")).toBeVisible();
+    await expect(page.getByText("microphone blocked")).toBeVisible();
+    // Escape minimizes without hanging up; End call closes cleanly
     await page.keyboard.press("Escape");
-    await expect(page.getByText("Microphone Blocked")).toBeHidden();
+    const miniBar = page.getByRole("region", { name: "Active call with Satya" });
+    await expect(miniBar).toBeVisible();
+    await miniBar.getByRole("button", { name: "End call" }).click();
+    await expect(miniBar).toBeHidden();
   });
 
-  test("8. Image Studio opens, validates prompt, generates image, and displays image actions", async ({ page }) => {
-    await setupChatMocks(page);
-    await page.route(/\/api\/imagine(\?|$)/, async (route) => {
-      await route.fulfill({
-        status: 200,
-        contentType: "application/json",
-        body: JSON.stringify({
-          image: TINY_PNG_DATA_URL,
-          revisedPrompt: "Warm analog film sunset over quiet ocean waves",
-        }),
-      });
-    });
-
-    await gotoChatReady(page);
-    await page.getByRole("button", { name: "Open image studio" }).click();
-    await expect(page.getByText("image studio")).toBeVisible();
-
-    // Submit a prompt
-    const promptInput = page.locator("textarea").first();
-    await promptInput.fill("warm sunset over ocean waves");
-    await page.getByRole("button", { name: "create with satya" }).click();
-
-    // Generated image + action buttons render in chat
-    await expect(page.getByAltText("Generated image")).toBeVisible({ timeout: 5000 });
-    await expect(page.getByRole("button", { name: "Save image" })).toBeVisible();
-    await expect(page.getByRole("button", { name: "Edit this image" })).toBeVisible();
-  });
-
-  test("9. Auth modal and Start Over confirmation work cleanly", async ({ page }) => {
+  test("8. Auth modal and Start Over confirmation work cleanly", async ({ page }) => {
     await setupChatMocks(page);
     await page.route(/\/api\/chat(\?|$)/, async (route) => {
       await route.fulfill({
@@ -359,32 +403,48 @@ test.describe("Satyabhama (HER) End-to-End Application Suite", () => {
     await expect(page.getByText("clear me soon")).toBeHidden();
   });
 
-  test("10. PWA manifest, service worker, security headers, and live API contracts pass", async ({ request }) => {
-    // Security headers on /chat
-    const chatPageRes = await request.get("/chat");
-    expect(chatPageRes.status()).toBe(200);
-    expect(chatPageRes.headers()["x-content-type-options"]).toBe("nosniff");
-    expect(chatPageRes.headers()["x-frame-options"]).toBe("DENY");
-    expect(chatPageRes.headers()["content-security-policy"]).toContain("default-src 'self'");
+  test("9. PWA manifest, service worker, VAD assets, security headers, and live API contracts pass", async ({ request }) => {
+    // Security headers on / (direct chat entry)
+    const rootPageRes = await request.get("/");
+    expect(rootPageRes.status()).toBe(200);
+    expect(rootPageRes.headers()["x-content-type-options"]).toBe("nosniff");
+    expect(rootPageRes.headers()["x-frame-options"]).toBe("DENY");
+    expect(rootPageRes.headers()["content-security-policy"]).toContain("default-src 'self'");
+    expect(rootPageRes.headers()["content-security-policy"]).toContain("'wasm-unsafe-eval'");
 
-    // Manifest & all icons return 200
+    // /chat cleanly redirects to /
+    const legacyChatRes = await request.get("/chat", { maxRedirects: 0 });
+    expect([307, 308]).toContain(legacyChatRes.status());
+    expect(legacyChatRes.headers()["location"]).toBe("/");
+
+    // Manifest & all icons return 200 and start_url is "/"
     const manifestRes = await request.get("/manifest.json");
     expect(manifestRes.status()).toBe(200);
     const manifest = await manifestRes.json();
     expect(manifest.short_name).toBe("Satya");
+    expect(manifest.start_url).toBe("/");
     expect(manifest.theme_color).toBe("#F7F2EA");
     for (const icon of manifest.icons as { src: string }[]) {
       const iconRes = await request.get(icon.src);
       expect(iconRes.status(), `Icon ${icon.src} should return 200`).toBe(200);
     }
 
-    // Service worker returns 200 with no-cache and valid badge icon
+    // Service worker returns 200 with no-cache, valid badge icon, and root /?c= route
     const swRes = await request.get("/sw.js");
     expect(swRes.status()).toBe(200);
     expect(swRes.headers()["cache-control"]).toContain("no-cache");
     const swBody = await swRes.text();
     expect(swBody).not.toContain("icon-72x72.png");
     expect(swBody).toContain("her-${data.conversationId}");
+    expect(swBody).toContain("/?c=");
+
+    // Lazy-loaded Silero VAD + custom AudioWorklet fallback assets are served cleanly
+    expect((await request.get("/vad/mic-worklet.js")).status()).toBe(200);
+    expect((await request.get("/vad/silero_vad_v5.onnx")).status()).toBe(200);
+    expect((await request.get("/vad/vad.worklet.bundle.min.js")).status()).toBe(200);
+
+    // TTS connection pool warmup endpoint returns 204
+    expect((await request.get("/api/tts?warmup=1")).status()).toBe(204);
 
     // Live API route validation checks
     const badChat = await request.post("/api/chat", { data: { messages: [] } });
@@ -411,7 +471,7 @@ test.describe("Satyabhama (HER) End-to-End Application Suite", () => {
     expect((await request.get("/api/cron/integrity")).status()).toBe(401);
   });
 
-  test("11. Markdown rendering (bold, italic, code, lists, safe links) and Stop Generating work cleanly", async ({ page }) => {
+  test("10. Markdown rendering (bold, italic, code, lists, safe links) and Stop Generating work cleanly", async ({ page }) => {
     await setupChatMocks(page);
 
     let callCount = 0;
@@ -476,51 +536,7 @@ test.describe("Satyabhama (HER) End-to-End Application Suite", () => {
     await expect(page.getByRole("button", { name: "Send message" })).toBeVisible();
   });
 
-  test("12. Image Studio is non-blocking so users can keep chatting while an image generates", async ({ page }) => {
-    await setupChatMocks(page);
-
-    // Delay /api/imagine so we can verify chat stays responsive while Studio generates
-    await page.route(/\/api\/imagine(\?|$)/, async (route) => {
-      await new Promise((r) => setTimeout(r, 1400));
-      await route.fulfill({
-        status: 200,
-        contentType: "application/json",
-        body: JSON.stringify({
-          image: TINY_PNG_DATA_URL,
-          revisedPrompt: "Warm golden hour window light",
-        }),
-      });
-    });
-
-    await page.route(/\/api\/chat(\?|$)/, async (route) => {
-      await route.fulfill({
-        status: 200,
-        contentType: "text/plain; charset=utf-8",
-        body: "still talking to you while that renders!",
-      });
-    });
-
-    await gotoChatReady(page);
-    await page.getByRole("button", { name: "Open image studio" }).click();
-    // P2: Streamlined Fine-tune disclosure replaces technical "Advanced" label
-    await expect(page.getByRole("button", { name: /fine-tune/i })).toBeVisible();
-
-    const promptInput = page.locator("textarea").first();
-    await promptInput.fill("golden hour window light");
-    await page.getByRole("button", { name: "create with satya" }).click();
-
-    // Generating placeholder is visible AND chat composer is immediately usable
-    await expect(page.getByRole("status", { name: "Generating image" })).toBeVisible();
-    const composer = page.getByPlaceholder("talk to me…");
-    await composer.fill("hey are you still here?");
-    await composer.press("Enter");
-
-    await expect(page.getByText("still talking to you while that renders!")).toBeVisible();
-    // Studio image finishes and lands in the conversation cleanly
-    await expect(page.getByAltText("Generated image")).toBeVisible({ timeout: 5000 });
-  });
-
-  test("13. Photo recognition uploads user image to /api/vision and renders Satya's natural reaction", async ({ page }) => {
+  test("11. Photo recognition uploads user image to /api/vision and renders Satya's natural reaction", async ({ page }) => {
     await setupChatMocks(page);
 
     let visionRequestBody: { image?: string; prompt?: string } | null = null;
@@ -558,7 +574,7 @@ test.describe("Satyabhama (HER) End-to-End Application Suite", () => {
     expect(visionRequestBody?.prompt).toContain("what do you think of this shot?");
   });
 
-  test("14. Cross-chat memory extracts personal facts early and carries context into a new chat", async ({ page }) => {
+  test("12. Cross-chat memory extracts personal facts early and carries context into a new chat", async ({ page }) => {
     await setupChatMocks(page);
 
     let extracted = false;
@@ -625,18 +641,21 @@ test.describe("Satyabhama (HER) End-to-End Application Suite", () => {
     expect(chatPayloads[chatPayloads.length - 1]?.memoryContext).toContain("Mochi");
   });
 
-  test("15. Expressive voice mode forwards active conversation mode to /api/tts during phone call", async ({ page }) => {
+  test("13. Phone call pickup greeting uses Satya's single voice cleanly without mode-selector clutter", async ({ page }) => {
     await setupChatMocks(page);
 
     const ttsBodies: Array<{ text?: string; voice?: string; mode?: string }> = [];
     await page.route(/\/api\/tts(\?|$)/, async (route) => {
+      if (route.request().method() === "GET") {
+        return route.fulfill({ status: 204, body: "" });
+      }
       ttsBodies.push(route.request().postDataJSON() as { text?: string; voice?: string; mode?: string });
       await route.fulfill({
         status: 200,
         contentType: "audio/mpeg",
         headers: {
-          "X-TTS-Engine": "gemini-3.8-tts",
-          "X-TTS-Emotion": "comfort",
+          "X-TTS-Engine": "edge-neural-v2",
+          "X-TTS-Emotion": "warm",
         },
         body: Buffer.alloc(0),
       });
@@ -644,22 +663,18 @@ test.describe("Satyabhama (HER) End-to-End Application Suite", () => {
 
     await gotoChatReady(page);
 
-    // Select comfort mode before placing call
-    const comfortBtn = page.getByRole("button", { name: "comfort", exact: true });
-    await comfortBtn.click();
-    await expect(comfortBtn).toHaveAttribute("data-active", "true");
-
-    // Open phone call -> pickup greeting fires after 350ms with mode="comfort"
+    // Open phone call -> pickup greeting fires with Satya's single consistent voice
     await page.locator("header").getByRole("button", { name: /call satya/i }).click();
     await expect.poll(() => ttsBodies.length, { timeout: 4000 }).toBeGreaterThan(0);
-    expect(ttsBodies[0]?.mode).toBe("comfort");
+    expect(ttsBodies[0]?.voice).toBe("en-US-AvaMultilingualNeural");
 
     // End call cleanly
-    await page.getByTitle("End phone call (Esc)").click();
-    await expect(page.getByTitle("End phone call (Esc)")).toBeHidden();
+    const dialog = page.getByRole("dialog", { name: "Satya" });
+    await dialog.getByRole("button", { name: "End call" }).click();
+    await expect(dialog).toBeHidden();
   });
 
-  test("16. Listen button shows immediate loading state, fires one single-voice TTS request, and stops cleanly without restarting", async ({ page }) => {
+  test("14. Listen button shows immediate loading state, fires one single-voice TTS request, and stops cleanly without restarting", async ({ page }) => {
     await setupChatMocks(page);
 
     await page.route(/\/api\/chat(\?|$)/, async (route) => {
@@ -710,5 +725,57 @@ test.describe("Satyabhama (HER) End-to-End Application Suite", () => {
     expect(ttsRequests.length).toBe(1);
     expect(ttsRequests[0]?.voice).toBe("en-US-AvaMultilingualNeural");
     await expect(listenBtn).toBeVisible();
+  });
+
+  test("15. Mobile viewport (390×844) renders clean chat and nocturnal Phone Call Mode with zero overflow or console errors", async ({ page }) => {
+    const consoleErrors: string[] = [];
+    const pageErrors: string[] = [];
+    page.on("console", (msg) => {
+      if (msg.type() === "error") consoleErrors.push(msg.text());
+    });
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    await setupChatMocks(page);
+    await gotoChatReady(page);
+
+    // Zero horizontal overflow on mobile chat canvas
+    const chatOverflow = await page.evaluate(
+      () => document.documentElement.scrollWidth - window.innerWidth
+    );
+    expect(chatOverflow).toBeLessThanOrEqual(1);
+
+    // Open Phone Call Mode on mobile
+    await page.locator("header").getByRole("button", { name: /call satya/i }).click();
+    const dialog = page.getByRole("dialog", { name: "Satya" });
+    await expect(dialog).toBeVisible();
+
+    // AudioAura canvas & controls fit cleanly inside 390x844 with zero clipping/overflow
+    const auraCanvas = dialog.locator("canvas").first();
+    await expect(auraCanvas).toBeVisible();
+    const auraBox = await auraCanvas.boundingBox();
+    expect(auraBox).not.toBeNull();
+    expect(auraBox!.x).toBeGreaterThanOrEqual(0);
+    expect(auraBox!.x + auraBox!.width).toBeLessThanOrEqual(390);
+
+    const endBtn = dialog.getByRole("button", { name: "End call" });
+    const endBox = await endBtn.boundingBox();
+    expect(endBox).not.toBeNull();
+    expect(endBox!.y + endBox!.height).toBeLessThanOrEqual(844);
+
+    // Minimize -> floating active-call pill fits inside 390px width
+    await dialog.getByRole("button", { name: "Minimize call to chat" }).click();
+    const miniBar = page.getByRole("region", { name: "Active call with Satya" });
+    await expect(miniBar).toBeVisible();
+    const miniBox = await miniBar.boundingBox();
+    expect(miniBox).not.toBeNull();
+    expect(miniBox!.x).toBeGreaterThanOrEqual(0);
+    expect(miniBox!.x + miniBox!.width).toBeLessThanOrEqual(390);
+
+    await miniBar.getByRole("button", { name: "End call" }).click();
+    await expect(miniBar).toBeHidden();
+
+    expect(pageErrors).toEqual([]);
+    expect(consoleErrors).toEqual([]);
   });
 });

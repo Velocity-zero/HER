@@ -2,21 +2,18 @@
  * HER — API Route Authentication
  *
  * Shared auth validation for all API routes.
- * Verifies the Supabase JWT from the Authorization header.
- *
- * Usage in any route:
- *   const auth = await validateApiRequest(req);
- *   if (auth.error) return auth.error;
- *   // auth.userId is available
+ * Verifies Supabase JWTs locally via `jose` (JWKS / HS256 secret) in <2ms
+ * with a short-TTL verified-token cache fallback for zero-latency voice turns.
  *
  * Guest mode:
- *   When Supabase isn't configured, all requests pass through
- *   with userId = "guest" (dev/local mode).
+ *   When Supabase isn't configured or no Authorization header is supplied,
+ *   requests pass through with userId = "guest".
  */
 
+import crypto from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
-import { isSupabaseConfigured } from "./supabase-client";
+import { createRemoteJWKSet, jwtVerify, decodeProtectedHeader } from "jose";
 
 // ── Types ──────────────────────────────────────────────────
 
@@ -43,40 +40,181 @@ export const MAX_MESSAGE_LENGTH = 10_000;
 /** Max messages array length in a single request */
 export const MAX_MESSAGES_COUNT = 60;
 
+// ── Local JWT Verification & Short-TTL Cache ───────────────
+
+let cachedJwksUrl = "";
+let cachedJwks: ReturnType<typeof createRemoteJWKSet> | null = null;
+
+interface VerifiedTokenEntry {
+  userId: string;
+  expiresAtMs: number;
+}
+
+const verifiedTokenCache = new Map<string, VerifiedTokenEntry>();
+const MAX_TOKEN_CACHE_ENTRIES = 500;
+const FALLBACK_CACHE_TTL_MS = 5 * 60 * 1000;
+
+function getSupabaseJwks(supabaseUrl: string): ReturnType<typeof createRemoteJWKSet> {
+  const normalized = supabaseUrl.replace(/\/$/, "");
+  const jwksUrl = `${normalized}/auth/v1/.well-known/jwks.json`;
+  if (!cachedJwks || cachedJwksUrl !== jwksUrl) {
+    cachedJwksUrl = jwksUrl;
+    cachedJwks = createRemoteJWKSet(new URL(jwksUrl));
+  }
+  return cachedJwks;
+}
+
+function hashToken(token: string): string {
+  return crypto.createHash("sha256").update(token).digest("hex");
+}
+
+function getCachedVerifiedUser(tokenHash: string): string | null {
+  const entry = verifiedTokenCache.get(tokenHash);
+  if (!entry) return null;
+  if (Date.now() >= entry.expiresAtMs) {
+    verifiedTokenCache.delete(tokenHash);
+    return null;
+  }
+  // Touch LRU order
+  verifiedTokenCache.delete(tokenHash);
+  verifiedTokenCache.set(tokenHash, entry);
+  return entry.userId;
+}
+
+function cacheVerifiedUser(tokenHash: string, userId: string, expSeconds?: number): void {
+  if (verifiedTokenCache.size >= MAX_TOKEN_CACHE_ENTRIES) {
+    const oldestKey = verifiedTokenCache.keys().next().value;
+    if (oldestKey) verifiedTokenCache.delete(oldestKey);
+  }
+  const now = Date.now();
+  const jwtExpMs = typeof expSeconds === "number" ? expSeconds * 1000 : now + FALLBACK_CACHE_TTL_MS;
+  const expiresAtMs = Math.min(jwtExpMs, now + FALLBACK_CACHE_TTL_MS);
+  if (expiresAtMs > now) {
+    verifiedTokenCache.set(tokenHash, { userId, expiresAtMs });
+  }
+}
+
+/**
+ * Attempts sub-2ms cryptographic verification of a Supabase JWT using `jose`:
+ * - Asymmetric tokens (ES256/RS256): verified via cached Supabase JWKS
+ * - Symmetric tokens (HS256): verified via `SUPABASE_JWT_SECRET` when present
+ *
+ * Returns:
+ * - `{ status: "ok", userId, exp }` on cryptographic pass
+ * - `{ status: "invalid" }` when the token is malformed, expired, or fails signature verification
+ * - `{ status: "fallback" }` when HS256 is used without `SUPABASE_JWT_SECRET` or JWKS is unreachable
+ */
+async function tryLocalJwtVerify(
+  token: string,
+  supabaseUrl: string
+): Promise<
+  | { status: "ok"; userId: string; exp?: number }
+  | { status: "invalid" }
+  | { status: "fallback" }
+> {
+  let alg: string | undefined;
+  try {
+    const header = decodeProtectedHeader(token);
+    alg = header.alg;
+  } catch {
+    return { status: "invalid" };
+  }
+
+  const issuer = `${supabaseUrl.replace(/\/$/, "")}/auth/v1`;
+
+  try {
+    if (alg && alg.startsWith("HS")) {
+      const jwtSecret = process.env.SUPABASE_JWT_SECRET?.trim();
+      if (!jwtSecret) return { status: "fallback" };
+      const { payload } = await jwtVerify(token, new TextEncoder().encode(jwtSecret), {
+        issuer,
+      });
+      if (typeof payload.sub === "string" && payload.sub.length > 0) {
+        return { status: "ok", userId: payload.sub, exp: payload.exp };
+      }
+      return { status: "invalid" };
+    }
+
+    const jwks = getSupabaseJwks(supabaseUrl);
+    const { payload } = await jwtVerify(token, jwks, { issuer });
+    if (typeof payload.sub === "string" && payload.sub.length > 0) {
+      return { status: "ok", userId: payload.sub, exp: payload.exp };
+    }
+    return { status: "invalid" };
+  } catch (err: unknown) {
+    const code = (err as { code?: string })?.code;
+    if (
+      code === "ERR_JWT_EXPIRED" ||
+      code === "ERR_JWS_SIGNATURE_VERIFICATION_FAILED" ||
+      code === "ERR_JWT_CLAIM_VALIDATION_FAILED" ||
+      code === "ERR_JWS_INVALID"
+    ) {
+      return { status: "invalid" };
+    }
+    // Network/JWKS fetch issue or unknown kid -> fall back cleanly to Supabase Auth API
+    return { status: "fallback" };
+  }
+}
+
+/** Test-only helper to reset the in-memory verified-token cache. */
+export function _clearAuthTokenCache(): void {
+  verifiedTokenCache.clear();
+}
+
 // ── Auth Validation ────────────────────────────────────────
 
 /**
  * Validate an API request's authentication.
  *
- * Extracts the Bearer token from the Authorization header,
- * verifies it with Supabase, and returns the authenticated user ID.
- *
- * Returns { userId, error: null } on success.
- * Returns { userId: null, error: NextResponse } on failure — return it directly.
+ * Extracts the Bearer token from the Authorization header, verifies it locally
+ * via `jose` (falling back to cached Supabase Auth verification), and returns
+ * the authenticated user ID.
  */
 export async function validateApiRequest(req: NextRequest): Promise<AuthResult> {
-  // If Supabase isn't configured (local dev without auth), allow all requests
-  if (!isSupabaseConfigured()) {
+  const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL?.trim();
+  const supabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY?.trim();
+  if (!supabaseUrl || !supabaseAnonKey) {
     return { userId: "guest", error: null };
   }
 
   const authHeader = req.headers.get("authorization");
-
-  // No auth header = guest mode — allow the request but with limited identity.
-  // Guest users get a device-based UUID from the client side (supabase-persistence.ts).
-  // This keeps the app fully usable without sign-in while still protecting
-  // authenticated users' data via token verification below.
   if (!authHeader?.startsWith("Bearer ")) {
     return { userId: "guest", error: null };
   }
 
-  const token = authHeader.slice(7); // Remove "Bearer "
+  const token = authHeader.slice(7).trim();
+  if (!token) {
+    return { userId: "guest", error: null };
+  }
 
+  // 1. Sub-millisecond cache hit for recently verified tokens
+  const tokenHash = hashToken(token);
+  const cachedUserId = getCachedVerifiedUser(tokenHash);
+  if (cachedUserId) {
+    return { userId: cachedUserId, error: null };
+  }
+
+  // 2. Local cryptographic JWT verification via jose (<2ms, zero per-turn Supabase RTT)
+  const local = await tryLocalJwtVerify(token, supabaseUrl);
+  if (local.status === "ok") {
+    cacheVerifiedUser(tokenHash, local.userId, local.exp);
+    return { userId: local.userId, error: null };
+  }
+  if (local.status === "invalid") {
+    return {
+      userId: null,
+      error: NextResponse.json(
+        { error: "Invalid or expired session" },
+        { status: 401 }
+      ),
+    };
+  }
+
+  // 3. Fallback: verify once with Supabase Auth API, then cache until expiry (max 5m)
   try {
-    // Create a one-off server client to verify the token
     const supabase = createClient(
-      process.env.NEXT_PUBLIC_SUPABASE_URL!,
-      process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!,
+      supabaseUrl,
+      supabaseAnonKey,
       {
         auth: { persistSession: false, autoRefreshToken: false },
       }
@@ -94,6 +232,7 @@ export async function validateApiRequest(req: NextRequest): Promise<AuthResult> 
       };
     }
 
+    cacheVerifiedUser(tokenHash, data.user.id);
     return { userId: data.user.id, error: null };
   } catch {
     return {

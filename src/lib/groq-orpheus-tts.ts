@@ -227,6 +227,63 @@ export function concatWavBuffers(buffers: Uint8Array[]): Uint8Array | null {
 }
 
 /**
+ * Streams a single <= 178-char Groq Orpheus WAV response directly without buffering the whole
+ * body on the server first. Returns null for multi-chunk text, cooldown, or upstream errors.
+ */
+export async function streamGroqOrpheusSingleChunk(
+  cleanText: string,
+  emotion?: string,
+  timeoutMs = 2800
+): Promise<Response | null> {
+  const apiKey = process.env.GROQ_API_KEY?.trim();
+  if (!apiKey || apiKey.startsWith("your_")) return null;
+  if (isOrpheusInCooldown()) return null;
+
+  const chunks = splitForOrpheus(cleanText);
+  if (chunks.length !== 1) return null;
+
+  const model = process.env.GROQ_TTS_MODEL || GROQ_ORPHEUS_MODEL;
+  const voice = process.env.GROQ_TTS_VOICE || SATYA_ORPHEUS_VOICE;
+  const input = formatOrpheusInput(chunks[0], emotion, true);
+
+  try {
+    const res = await fetch(GROQ_ORPHEUS_URL, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        model,
+        voice,
+        input,
+        response_format: "wav",
+      }),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+
+    if (!res.ok || !res.body) {
+      const errText = await res.text().catch(() => "");
+      if (errText.includes("model_terms_required")) {
+        orpheusCooldownUntil = Date.now() + 60_000;
+        console.warn("[TTS Groq Orpheus] Model terms not yet accepted — falling back to Edge Neural v2");
+      } else if (res.status === 429) {
+        orpheusCooldownUntil = Date.now() + 30_000;
+        console.warn("[TTS Groq Orpheus] Rate limited (429) — falling back to Edge Neural v2");
+      } else {
+        console.warn(`[TTS Groq Orpheus] HTTP ${res.status}:`, errText.slice(0, 180));
+      }
+      return null;
+    }
+
+    return res;
+  } catch (err) {
+    console.warn("[TTS Groq Orpheus] Stream fallback to Edge Neural v2:", err instanceof Error ? err.message : err);
+    return null;
+  }
+}
+
+/**
  * Synthesizes speech via Groq Orpheus v1 English (`autumn`).
  * Returns null cleanly (and sets a short circuit-breaker cooldown) if GROQ_API_KEY
  * is absent, terms are not yet accepted, or Groq is temporarily rate-limited.
@@ -234,7 +291,7 @@ export function concatWavBuffers(buffers: Uint8Array[]): Uint8Array | null {
 export async function synthesizeGroqOrpheusTTS(
   cleanText: string,
   emotion?: string,
-  timeoutMs = 7000
+  timeoutMs = 2800
 ): Promise<Uint8Array | null> {
   const apiKey = process.env.GROQ_API_KEY?.trim();
   if (!apiKey || apiKey.startsWith("your_")) return null;

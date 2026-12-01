@@ -1,7 +1,6 @@
 "use client";
 
 import { useState, useCallback, useRef, useEffect } from "react";
-import Link from "next/link";
 import type { ConversationSummary } from "@/lib/supabase-persistence";
 import { useAuth } from "@/components/AuthProvider";
 import NotificationSettings from "@/components/chat/NotificationSettings";
@@ -25,7 +24,6 @@ interface HistoryDrawerProps {
   conversations: ConversationSummary[];
   activeConversationId: string | null;
   onSelectConversation: (id: string) => void;
-  onNewChat: () => void;
   onRenameConversation: (id: string, title: string) => Promise<boolean>;
   onDeleteConversation: (id: string) => Promise<boolean>;
   isAuthenticated: boolean;
@@ -100,7 +98,6 @@ export default function HistoryDrawer({
   conversations,
   activeConversationId,
   onSelectConversation,
-  onNewChat,
   onRenameConversation,
   onDeleteConversation,
   isAuthenticated,
@@ -201,11 +198,6 @@ export default function HistoryDrawer({
     },
     [onSelectConversation, onClose, loading, busyId]
   );
-
-  const handleNewChat = useCallback(() => {
-    onNewChat();
-    onClose();
-  }, [onNewChat, onClose]);
 
   const startRename = useCallback(
     (convo: ConversationSummary) => {
@@ -502,28 +494,7 @@ export default function HistoryDrawer({
           )}
         </div>
 
-        {/* New chat button */}
-        {isAuthenticated && (
-          <div className="px-5 pb-2 sm:px-6">
-            <button
-              onClick={handleNewChat}
-              aria-label="Start a new chat"
-              className="flex w-full items-center gap-2 rounded-xl border border-her-border/25 bg-her-surface/20 px-3.5 py-2.5 text-[11px] tracking-[0.06em] text-her-text-muted/45 transition-all duration-300 hover:border-her-accent/20 hover:bg-her-accent/[0.04] hover:text-her-text-muted/65 active:scale-[0.98]"
-            >
-              <svg
-                xmlns="http://www.w3.org/2000/svg"
-                viewBox="0 0 20 20"
-                fill="currentColor"
-                className="h-3.5 w-3.5"
-              >
-                <path d="M10.75 4.75a.75.75 0 00-1.5 0v4.5h-4.5a.75.75 0 000 1.5h4.5v4.5a.75.75 0 001.5 0v-4.5h4.5a.75.75 0 000-1.5h-4.5v-4.5z" />
-              </svg>
-              new chat
-            </button>
-          </div>
-        )}
-
-        {/* Notifications row — same family as new-chat, slightly quieter */}
+        {/* Notifications row */}
         {isAuthenticated && (
           <div className="px-5 pb-3 sm:px-6">
             <button
@@ -595,29 +566,6 @@ export default function HistoryDrawer({
               ))}
             </div>
           )}
-        </div>
-
-        {/* Footer — back to landing, sits above the gradient hairline */}
-        <div className="px-5 pb-2 pt-1 sm:px-6">
-          <Link
-            href="/"
-            className="flex items-center justify-center gap-1.5 rounded-full py-1.5 text-[10px] tracking-[0.12em] text-her-text-muted/30 transition-colors duration-300 hover:text-her-text-muted/60"
-            aria-label="Back to landing page"
-          >
-            <svg
-              xmlns="http://www.w3.org/2000/svg"
-              viewBox="0 0 20 20"
-              fill="currentColor"
-              className="h-2.5 w-2.5"
-            >
-              <path
-                fillRule="evenodd"
-                d="M17 10a.75.75 0 01-.75.75H5.612l4.158 3.96a.75.75 0 11-1.04 1.08l-5.5-5.25a.75.75 0 010-1.08l5.5-5.25a.75.75 0 111.04 1.08L5.612 9.25H16.25A.75.75 0 0117 10z"
-                clipRule="evenodd"
-              />
-            </svg>
-            back to landing
-          </Link>
         </div>
 
         {/* Subtle bottom border glow */}

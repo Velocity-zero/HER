@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   inferConversationalProsody,
-  formatForExpressiveTTS,
+  cleanTextForSpeech,
 } from "../../src/lib/voice-styles";
 import { generateSecMsGecV2 } from "../../src/lib/edge-tts-direct";
 import { SentenceChunker } from "../../src/lib/sentence-chunker";
@@ -25,7 +25,6 @@ test("Expressive Voice Prosody — infers non-robotic emotion across modes & tex
   const playful = inferConversationalProsody("haha no way that actually happened!");
   assert.equal(playful.emotion, "playful");
   assert.notEqual(playful.rate, "+0%");
-  assert.ok(playful.actingStyle.length > 20);
 
   const excited = inferConversationalProsody("Wait omg that is so good, congrats!");
   assert.equal(excited.emotion, "excited");
@@ -53,11 +52,9 @@ test("Expressive Voice Prosody — infers non-robotic emotion across modes & tex
   );
 });
 
-test("Expressive TTS Formatter — injects subtle Gemini vocal cues without mangling words", () => {
-  const formatted = formatForExpressiveTTS("haha wait — ahh... I needed that.");
-  assert.ok(formatted.includes("<laugh> haha"));
-  assert.ok(formatted.includes("<short pause>"));
-  assert.ok(formatted.includes("<sigh>"));
+test("Speech Cleaner — strips markdown, links, emojis, and whispers cleanly for TTS", () => {
+  const cleaned = cleanTextForSpeech("haha *wait* — [check this](https://example.com) 😊 `ok`");
+  assert.equal(cleaned, "haha wait — check this ok");
 });
 
 test("SentenceChunker — emits early first clause for low voice-call latency", () => {
@@ -244,13 +241,21 @@ test("Cross-Chat Memory Architecture — ranks and injects cross-chat facts clea
     systemPrompt.length < textCtx[0].content.length * 0.5,
     "Call mode system prompt must be compact (<50% of text prompt) for low-latency prefill"
   );
+  // P1 KV-cache prefix ordering: static persona & call instructions MUST precede dynamic time block
+  const liveModeIdx = systemPrompt.indexOf("LIVE PHONE CALL MODE");
+  const timeBlockIdx = systemPrompt.indexOf("CURRENT DATE & TIME");
+  assert.ok(liveModeIdx >= 0 && timeBlockIdx > liveModeIdx, "Static persona/call block must precede dynamic time block for KV-cache prefix hits");
 });
 
-test("/api/tts — enforces Satya's single consistent warm female voice (en-US-AvaMultilingualNeural)", async () => {
-  const { DEFAULT_VOICE, FALLBACK_VOICE, ALLOWED_VOICES } = await import("../../src/app/api/tts/route");
+test("/api/tts — enforces Satya's single consistent warm female voice and supports GET ?warmup=1", async () => {
+  const { DEFAULT_VOICE, FALLBACK_VOICE, ALLOWED_VOICES, GET } = await import("../../src/app/api/tts/route");
+  const { NextRequest } = await import("next/server");
   assert.equal(DEFAULT_VOICE, "en-US-AvaMultilingualNeural");
   assert.equal(FALLBACK_VOICE, "en-US-AvaMultilingualNeural");
   assert.equal(Object.values(ALLOWED_VOICES).every((v) => v === "en-US-AvaMultilingualNeural"), true);
+
+  const warmupRes = await GET(new NextRequest("http://localhost:3000/api/tts?warmup=1"));
+  assert.equal(warmupRes.status, 204);
 });
 
 test("/api/imagine — retries with original prompt when Flux returns CONTENT_FILTERED on enhanced prompt", async () => {

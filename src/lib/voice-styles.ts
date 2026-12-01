@@ -1,18 +1,15 @@
 /**
- * HER — Voice Styles & Paralinguistics Engine
+ * HER — Voice Styles, Speech Sanitization & Paralinguistics Engine
  *
- * Provides granular emotional prosody and realistic paralinguistic vocalizations
- * for speech synthesis and conversational expression.
- *
- * Supports:
- * - 53 emotional & delivery styles (amazed, amused, angry, annoyed, anxious, etc.)
- * - Realistic human paralinguistics (laughter, coughing, throat clearing, breathing, sighing, yawning)
- * - Automatic extraction of inline tags like [whispering], *sighs*, [laughter], [excited]
+ * Single source of truth for:
+ * - Satya's signature neural voice ID
+ * - Speech-safe text cleaning (shared by client captions & /api/tts)
+ * - Fallback stripping of legacy bracketed/asterisk style tags
+ * - Subtle conversational prosody inference for natural spoken cadence
  */
 
 /**
  * Satya's single signature female voice across chat Listen, voice notes, and phone calls.
- * Microsoft Ava Multilingual Neural HD — warm, natural, emotionally expressive, zero daily cap.
  */
 export const SATYA_VOICE = "en-US-AvaMultilingualNeural";
 
@@ -34,8 +31,6 @@ export interface InferredProsody {
   rate: string;
   pitch: string;
   volume: string;
-  /** Natural acting direction for expressive neural TTS engines */
-  actingStyle: string;
 }
 
 export const VOICE_STYLES: Record<string, VoiceProsodyConfig> = {
@@ -94,10 +89,6 @@ export const VOICE_STYLES: Record<string, VoiceProsodyConfig> = {
   whispering: { rate: "-10%", pitch: "-6Hz", volume: "-40%" },
 };
 
-/**
- * Phonetic approximations of human paralinguistic utterances
- * for seamless speech synthesis.
- */
 export const PARALINGUISTIC_SOUNDS: Record<string, string> = {
   laughter: "haha...",
   laughing: "haha...",
@@ -121,8 +112,55 @@ export const PARALINGUISTIC_SOUNDS: Record<string, string> = {
 };
 
 /**
- * Extract styles and paralinguistics from input text.
- * Returns the prosody parameters and the natural speech text with vocalizations.
+ * Shared speech sanitizer used by both client live captions (VoicePlayer) and server /api/tts.
+ * Strips markdown, URLs, code blocks, emojis, and leaked stage directions (*laughs*, [whispering])
+ * so synthesized audio and captions read naturally.
+ */
+export function cleanTextForSpeech(input: string): string {
+  if (!input) return "";
+
+  return input
+    // Remove fenced code blocks
+    .replace(/```[\s\S]*?```/g, " ")
+    // Unwrap inline code
+    .replace(/`([^`]+)`/g, "$1")
+    // Convert markdown links [text](url) -> text
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    // Remove raw URLs
+    .replace(/https?:\/\/\S+/g, "")
+    // Convert bold to plain text
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/__([^_]+)__/g, "$1")
+    // Convert human laughter and sighing cues to natural spoken sounds
+    .replace(/(?:\*|\[|\()\s*(?:laughs|chuckles|giggles|laughter|laughing)\s*(?:\*|\]|\))/gi, " haha ")
+    .replace(/(?:\*|\[|\()\s*(?:sighs|sighing|sigh)\s*(?:\*|\]|\))/gi, " ahh... ")
+    .replace(/(?:\*|\[|\()\s*(?:clears throat|throat clearing)\s*(?:\*|\]|\))/gi, " ahem... ")
+    .replace(/(?:\*|\[|\()\s*(?:yawns|yawning)\s*(?:\*|\]|\))/gi, " ")
+    // Strip roleplay action verbs in asterisks e.g. *smiles*, *pauses*, *looks away*
+    .replace(/\*\s*(?:smiles?|grins?|pauses?|blushes?|looks?|leans?|winks?|chuckles?|gasps?|sighs?|whispers?|nods?|gently|softly)[^*]*\*/gi, " ")
+    // Strip bracketed style tags ([whispering], [calm], [warmly])
+    .replace(/\[[^\]]+\]/g, " ")
+    // Strip parenthetical stage directions
+    .replace(/\((?:whispering|softly|gently|warmly|smiling|pause|laughing|calm|quietly|excited)\)/gi, " ")
+    // Convert remaining single asterisks / underscores (italics) to plain words
+    .replace(/\*([^*]+)\*/g, "$1")
+    .replace(/_([^_]+)_/g, "$1")
+    // Remove markdown headers, list bullets, blockquotes at start of line
+    .replace(/^[#>\s*-]+/gm, " ")
+    // Remove emojis
+    .replace(
+      /[\u{1F600}-\u{1F64F}\u{1F300}-\u{1F5FF}\u{1F680}-\u{1F6FF}\u{1F1E0}-\u{1F1FF}\u{2600}-\u{26FF}\u{2700}-\u{27BF}\u{1F900}-\u{1F9FF}\u{1FA70}-\u{1FAFF}]/gu,
+      ""
+    )
+    // Normalize ellipsis
+    .replace(/\.{3,}/g, "...")
+    // Collapse excess whitespace
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/**
+ * Extract legacy explicit style tags and paralinguistics if present in raw text.
  */
 export function processSpeechText(
   rawText: string,
@@ -145,7 +183,6 @@ export function processSpeechText(
   let volume = "+0%";
   let detectedStyle: string | undefined;
 
-  // 1. Detect bracketed or starred styles (e.g., [whispering], *whispers*, [excited])
   for (const [styleName, prosody] of Object.entries(VOICE_STYLES)) {
     const styleRegex = new RegExp(
       `(?:\\[|\\*|\\()\\s*(${styleName}|${styleName}ly)?\\s*(?:\\]|\\*|\\))`,
@@ -161,7 +198,6 @@ export function processSpeechText(
     }
   }
 
-  // 2. Replace paralinguistics with natural phonetic vocalizations
   for (const [tag, sound] of Object.entries(PARALINGUISTIC_SOUNDS)) {
     const paraRegex = new RegExp(
       `(?:\\[|\\*|\\()\\s*(${tag}|clears throat|takes a breath|takes a deep breath)\\s*(?:\\]|\\*|\\))`,
@@ -172,7 +208,6 @@ export function processSpeechText(
     }
   }
 
-  // 3. Clean up loose emotion brackets e.g. [amazed] or [sympathetic]
   text = text.replace(/\[[a-zA-Z_\s-]+\]/g, " ");
 
   return {
@@ -185,9 +220,8 @@ export function processSpeechText(
 }
 
 /**
- * Infers natural conversational emotion & prosody from plain text and conversation mode.
- * Prevents flat, robotic +0%/+0Hz delivery even when the model emits clean, tag-free prose
- * (as enforced in call mode and style.ts).
+ * Infers natural conversational emotion & subtle prosody from plain text.
+ * Keeps spoken delivery warm and alive without synthetic distortion.
  */
 export function inferConversationalProsody(
   text: string,
@@ -196,51 +230,29 @@ export function inferConversationalProsody(
   const t = text.trim();
   const lower = t.toLowerCase();
 
-  // 1. Playful / laughing / teasing cues (subtle pitch lift avoids synthetic distortion)
   if (
     /\b(haha|hehe|lmao|lol|hilarious|kidding|teasing|ridiculous|wild|chaotic|no way)\b/.test(lower) ||
     /😂|😄|😆|😜|😏/.test(t)
   ) {
-    return {
-      emotion: "playful",
-      rate: "+4%",
-      pitch: "+3Hz",
-      volume: "+2%",
-      actingStyle: "Speak warmly with a light, playful smile and natural conversational rhythm, as a close friend laughing softly.",
-    };
+    return { emotion: "playful", rate: "+4%", pitch: "+3Hz", volume: "+2%" };
   }
 
-  // 2. Excited / celebratory cues
   if (
     /!/.test(t) &&
     /\b(yes|wait|oh|omg|amazing|awesome|proud|incredible|love that|congrats|finally|whoa|so good|yay)\b/.test(lower)
   ) {
-    return {
-      emotion: "excited",
-      rate: "+6%",
-      pitch: "+4Hz",
-      volume: "+4%",
-      actingStyle: "Speak with genuine warmth, bright energy, and natural enthusiasm, like a best friend sharing exciting news.",
-    };
+    return { emotion: "excited", rate: "+6%", pitch: "+4Hz", volume: "+4%" };
   }
 
-  // 3. Comfort / tender / empathetic cues (or comfort mode)
   if (
     mode === "comfort" ||
     /\b(i'm sorry|that's heavy|that sounds hard|exhausting|overwhelming|take a breath|right here|it's okay|no rush|tough day|rough|hurts|drained|tired|breathe|gentle)\b/.test(
       lower
     )
   ) {
-    return {
-      emotion: "comfort",
-      rate: "-5%",
-      pitch: "-2Hz",
-      volume: "-2%",
-      actingStyle: "Speak softly, gently, and unhurriedly with deep warmth and closeness, like comforting someone you care about.",
-    };
+    return { emotion: "comfort", rate: "-5%", pitch: "-2Hz", volume: "-2%" };
   }
 
-  // 4. Deep / reflective cues (or deep mode)
   if (
     mode === "deep" ||
     /\b(honestly|i wonder|makes me think|meaning|feels like|quietly|underneath|truth is|sometimes|realize)\b/.test(
@@ -248,83 +260,35 @@ export function inferConversationalProsody(
     ) ||
     /\.{3}|—/.test(t)
   ) {
-    return {
-      emotion: "reflective",
-      rate: "-4%",
-      pitch: "-1Hz",
-      volume: "-1%",
-      actingStyle: "Speak thoughtfully and intimately at a relaxed pace, with natural pauses and quiet sincerity.",
-    };
+    return { emotion: "reflective", rate: "-4%", pitch: "-1Hz", volume: "-1%" };
   }
 
-  // 5. Curious / engaging question cues (or curious mode)
   if (mode === "curious" || /\?$/.test(t)) {
-    return {
-      emotion: "curious",
-      rate: "+2%",
-      pitch: "+2Hz",
-      volume: "+1%",
-      actingStyle: "Speak with genuine curiosity, lightness, and an engaged conversational lift at the end.",
-    };
+    return { emotion: "curious", rate: "+2%", pitch: "+2Hz", volume: "+1%" };
   }
 
-  // 6. Playful mode baseline
   if (mode === "playful") {
-    return {
-      emotion: "playful",
-      rate: "+3%",
-      pitch: "+2Hz",
-      volume: "+2%",
-      actingStyle: "Speak in a lively, warm, slightly teasing tone with relaxed everyday cadence.",
-    };
+    return { emotion: "playful", rate: "+3%", pitch: "+2Hz", volume: "+2%" };
   }
 
-  // 7. Reassuring short check-ins
   if (/\b(i got you|don't worry|you've got this|all good|we can figure|i'm here)\b/.test(lower)) {
-    return {
-      emotion: "reassuring",
-      rate: "-2%",
-      pitch: "+1Hz",
-      volume: "+0%",
-      actingStyle: "Speak steadily and warmly with calm reassurance and natural human phrasing.",
-    };
+    return { emotion: "reassuring", rate: "-2%", pitch: "+1Hz", volume: "+0%" };
   }
 
-  // 8. Default warm human baseline — subtle natural lift, never dead flat +0% / +0Hz
-  return {
-    emotion: "warm",
-    rate: "+1%",
-    pitch: "+1Hz",
-    volume: "+0%",
-    actingStyle: "Speak naturally, warmly, and conversationally like a close friend on a real phone call — relaxed, intimate, and unscripted.",
-  };
-}
-
-/**
- * Formats text for Gemini 3.8 Flash Lite TTS with subtle natural inline vocal cues
- * (e.g. <laugh>, <sigh>, <short pause>) without changing the spoken words.
- */
-export function formatForExpressiveTTS(cleanText: string): string {
-  return cleanText
-    .replace(/\b(haha+|hehe+)\b/gi, "<laugh> $1")
-    .replace(/\bahh\.\.\./gi, "<sigh>")
-    .replace(/\s*—\s*/g, " <short pause> ")
-    .replace(/\s+/g, " ")
-    .trim();
+  return { emotion: "warm", rate: "+1%", pitch: "+1Hz", volume: "+0%" };
 }
 
 /**
  * Server-side TTS synthesis for notification voice notes and background audio generation.
- * Uses direct Edge Neural TTS v2 with inferred emotional prosody.
  */
 export async function synthesizeVoiceNoteAudio(
   text: string,
-  preferredVoice: string = "en-US-AvaMultilingualNeural",
+  preferredVoice: string = SATYA_VOICE,
   mode?: string
 ): Promise<{ audioUrl: string; duration: number } | null> {
   try {
     const processed = processSpeechText(text);
-    const cleanText = processed.cleanText;
+    const cleanText = cleanTextForSpeech(processed.cleanText);
     if (!cleanText) return null;
 
     const inferred = inferConversationalProsody(cleanText, mode);
@@ -346,5 +310,3 @@ export async function synthesizeVoiceNoteAudio(
     return null;
   }
 }
-
-

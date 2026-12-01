@@ -44,9 +44,11 @@ export function logPipelineStage(stage: string, text: string): PipelineStageLog 
     hash,
   };
 
-  console.log(
-    `[HER PIPELINE]\nStage: ${stageLog.stage}\ncharacter_count: ${stageLog.character_count}\nword_count: ${stageLog.word_count}\nline_count: ${stageLog.line_count}\nlast_100_characters: "${stageLog.last_100_characters.replace(/\n/g, "\\n")}"\nhash: ${stageLog.hash}`
-  );
+  if (typeof process !== "undefined" && process.env?.HER_PIPELINE_DEBUG === "true") {
+    console.log(
+      `[HER PIPELINE]\nStage: ${stageLog.stage}\ncharacter_count: ${stageLog.character_count}\nword_count: ${stageLog.word_count}\nline_count: ${stageLog.line_count}\nlast_100_characters: "${stageLog.last_100_characters.replace(/\n/g, "\\n")}"\nhash: ${stageLog.hash}`
+    );
+  }
 
   return stageLog;
 }

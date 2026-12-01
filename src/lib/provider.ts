@@ -6,7 +6,7 @@
  *
  * HER itself never knows or cares which model/provider is active.
  *
- * Step — Provider-Agnostic LLM Router (OpenCode Zen Primary + NVIDIA Fallback)
+ * Provider-Agnostic LLM Router (NVIDIA NIM + Groq LPU)
  */
 
 import { ModelMessage } from "./types";

@@ -2,15 +2,19 @@ import { NextRequest, NextResponse } from "next/server";
 import { spawn } from "node:child_process";
 import {
   SATYA_VOICE,
+  cleanTextForSpeech,
   processSpeechText,
   inferConversationalProsody,
 } from "@/lib/voice-styles";
-import { streamEdgeTTSDirect } from "@/lib/edge-tts-direct";
+import { streamEdgeTTSDirect, warmEdgeTTSPool } from "@/lib/edge-tts-direct";
 import {
+  streamGroqOrpheusSingleChunk,
   synthesizeGroqOrpheusTTS,
   SATYA_ORPHEUS_VOICE,
 } from "@/lib/groq-orpheus-tts";
 import { validateApiRequest, checkBodySize } from "@/lib/api-auth";
+
+export { cleanTextForSpeech };
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -54,53 +58,6 @@ function addToCache(key: string, entry: Omit<CachedAudio, "timestamp">): void {
     if (firstKey) audioCache.delete(firstKey);
   }
   audioCache.set(key, { ...entry, timestamp: Date.now() });
-}
-
-/**
- * Strips markdown, URLs, code blocks, emojis, and roleplay action tags (*laughs*, [whispering])
- * so synthesized speech sounds completely natural without spelling out action directions.
- */
-export function cleanTextForSpeech(input: string): string {
-  if (!input) return "";
-
-  return input
-    // Remove code blocks
-    .replace(/```[\s\S]*?```/g, " ")
-    // Remove inline code
-    .replace(/`([^`]+)`/g, "$1")
-    // Remove markdown links [text](url) -> text
-    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
-    // Remove raw URLs
-    .replace(/https?:\/\/\S+/g, "")
-    // Convert bold to plain text first so bold names (**Satya**) are preserved
-    .replace(/\*\*([^*]+)\*\*/g, "$1")
-    .replace(/__([^_]+)__/g, "$1")
-    // Convert human laughter and sighing cues to natural conversational spoken sounds
-    .replace(/(?:\*|\[|\()\s*(?:laughs|chuckles|giggles|laughter|laughing)\s*(?:\*|\]|\))/gi, " haha ")
-    .replace(/(?:\*|\[|\()\s*(?:sighs|sighing|sigh)\s*(?:\*|\]|\))/gi, " ahh... ")
-    .replace(/(?:\*|\[|\()\s*(?:clears throat|throat clearing)\s*(?:\*|\]|\))/gi, " ahem... ")
-    .replace(/(?:\*|\[|\()\s*(?:yawns|yawning)\s*(?:\*|\]|\))/gi, " ")
-    // Strip common roleplay action verbs in asterisks e.g. *smiles*, *pauses*, *looks away*, *softly giggles*
-    .replace(/\*\s*(?:smiles?|grins?|pauses?|blushes?|looks?|leans?|winks?|chuckles?|gasps?|sighs?|whispers?|nods?|gently|softly)[^*]*\*/gi, " ")
-    // Strip bracketed style tags ([whispering], [calm], [warmly])
-    .replace(/\[[^\]]+\]/g, " ")
-    // Strip parenthetical stage directions like (softly), (whispering), (gently)
-    .replace(/\((?:whispering|softly|gently|warmly|smiling|pause|laughing|calm|quietly|excited)\)/gi, " ")
-    // Convert remaining single asterisks (italics) to plain words
-    .replace(/\*([^*]+)\*/g, "$1")
-    .replace(/_([^_]+)_/g, "$1")
-    // Remove markdown headers, list bullets, quotes at start of line
-    .replace(/^[#>\s*-]+/gm, " ")
-    // Remove emojis
-    .replace(
-      /[\u{1F600}-\u{1F64F}\u{1F300}-\u{1F5FF}\u{1F680}-\u{1F6FF}\u{1F1E0}-\u{1F1FF}\u{2600}-\u{26FF}\u{2700}-\u{27BF}\u{1F900}-\u{1F9FF}\u{1FA70}-\u{1FAFF}]/gu,
-      ""
-    )
-    // Normalize punctuation ellipsis
-    .replace(/\.{3,}/g, "...")
-    // Collapse excess whitespace
-    .replace(/\s+/g, " ")
-    .trim();
 }
 
 /**
@@ -265,8 +222,60 @@ async function handleTTSRequest(
     });
   }
 
-  // 4. Primary ultra-fast engine: Groq Orpheus v1 English (`autumn`, ~350-550ms)
-  // Automatically falls back cleanly (with 60s circuit-breaker) if terms are not yet accepted.
+  // 4. Primary ultra-fast engine: Groq Orpheus v1 English (`autumn`, ~300-500ms)
+  // For single-chunk spoken sentences (<=178 chars), stream directly without buffering the full WAV first.
+  const orpheusStreamRes = await streamGroqOrpheusSingleChunk(textToSynthesize, emotion);
+  if (orpheusStreamRes?.body) {
+    const reader = orpheusStreamRes.body.getReader();
+    const collected: Uint8Array[] = [];
+    const passThrough = new ReadableStream<Uint8Array>({
+      async start(controller) {
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (value && value.byteLength > 0) {
+              collected.push(value);
+              controller.enqueue(value);
+            }
+          }
+          const totalLen = collected.reduce((acc, c) => acc + c.byteLength, 0);
+          if (totalLen > 44) {
+            const merged = new Uint8Array(totalLen);
+            let off = 0;
+            for (const c of collected) {
+              merged.set(c, off);
+              off += c.byteLength;
+            }
+            addToCache(cacheKey, {
+              buffer: merged,
+              contentType: "audio/wav",
+              engine: "groq-orpheus",
+              emotion,
+            });
+          }
+          controller.close();
+        } catch {
+          controller.close();
+        }
+      },
+      async cancel() {
+        await reader.cancel().catch(() => {});
+      },
+    });
+    return new Response(passThrough, {
+      status: 200,
+      headers: {
+        "Content-Type": "audio/wav",
+        "Cache-Control": "no-store",
+        "X-Audio-Cache": "MISS",
+        "X-TTS-Engine": "groq-orpheus-stream",
+        "X-TTS-Voice": SATYA_ORPHEUS_VOICE,
+        "X-TTS-Emotion": emotion,
+      },
+    });
+  }
+
   const orpheusAudio = await synthesizeGroqOrpheusTTS(textToSynthesize, emotion);
   if (orpheusAudio && orpheusAudio.byteLength > 0) {
     addToCache(cacheKey, {
@@ -438,6 +447,10 @@ export async function POST(req: NextRequest) {
 export async function GET(req: NextRequest) {
   try {
     const { searchParams } = req.nextUrl;
+    if (searchParams.get("warmup") === "1") {
+      warmEdgeTTSPool(2);
+      return new Response(null, { status: 204, headers: { "Cache-Control": "no-store" } });
+    }
     return await handleTTSRequest(req, {
       rawText: searchParams.get("text") || "",
       mode: searchParams.get("mode") || "",
