@@ -293,7 +293,7 @@ export async function GET(req: NextRequest) {
           {
             title: "HER",
             body: messageText,
-            data: { conversationId: convoId, url: "/chat" },
+            data: { conversationId: convoId, url: "/" },
           },
           { userId }
         ).catch(() => {});

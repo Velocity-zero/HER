@@ -1,0 +1,107 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#F7F2EA" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+    <title>Satya — Offline</title>
+    <style>
+      :root {
+        color-scheme: light;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      html,
+      body {
+        margin: 0;
+        height: 100%;
+        height: 100dvh;
+        background: #f7f2ea;
+        color: #2e2723;
+        font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+        -webkit-font-smoothing: antialiased;
+        -webkit-tap-highlight-color: transparent;
+        user-select: none;
+      }
+      main {
+        display: flex;
+        min-height: 100%;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        text-align: center;
+        padding: max(24px, env(safe-area-inset-top)) max(24px, env(safe-area-inset-right))
+          max(24px, env(safe-area-inset-bottom)) max(24px, env(safe-area-inset-left));
+      }
+      .dot {
+        width: 9px;
+        height: 9px;
+        border-radius: 999px;
+        background: rgba(201, 110, 90, 0.6);
+        box-shadow: 0 0 20px 4px rgba(201, 110, 90, 0.14);
+        margin-bottom: 24px;
+        animation: breathe 4s ease-in-out infinite;
+      }
+      @keyframes breathe {
+        0%,
+        100% {
+          transform: scale(1);
+          opacity: 0.5;
+        }
+        50% {
+          transform: scale(1.2);
+          opacity: 1;
+        }
+      }
+      h1 {
+        margin: 0 0 10px;
+        font-family: Georgia, "Times New Roman", serif;
+        font-size: 20px;
+        font-weight: 300;
+        letter-spacing: 0.04em;
+        color: rgba(46, 39, 35, 0.85);
+      }
+      p {
+        margin: 0 0 28px;
+        max-width: 280px;
+        font-size: 13px;
+        line-height: 1.6;
+        color: rgba(111, 98, 90, 0.72);
+      }
+      button {
+        min-height: 44px;
+        min-width: 132px;
+        padding: 10px 24px;
+        border-radius: 999px;
+        border: 1px solid rgba(201, 110, 90, 0.32);
+        background: rgba(201, 110, 90, 0.08);
+        color: #b85c4b;
+        font-size: 13px;
+        letter-spacing: 0.06em;
+        cursor: pointer;
+        touch-action: manipulation;
+        transition: background 0.2s ease, transform 0.15s ease;
+      }
+      button:active {
+        transform: scale(0.97);
+        background: rgba(201, 110, 90, 0.16);
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <div class="dot" aria-hidden="true"></div>
+      <h1>you&apos;re offline</h1>
+      <p>satya will be right here as soon as your connection returns.</p>
+      <button type="button" onclick="window.location.reload()">try again</button>
+    </main>
+    <script>
+      window.addEventListener("online", function () {
+        window.location.reload();
+      });
+    </script>
+  </body>
+</html>

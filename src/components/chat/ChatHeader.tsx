@@ -5,11 +5,10 @@ import { Phone } from "lucide-react";
 import { useAuth } from "@/components/AuthProvider";
 
 /**
- * ChatHeader â€” Refined, cinematic header.
- * Stripped to three elements: history (left) Â· HER wordmark (center) Â· new chat (right).
- * The breathing dot still anchors the room. Identity, notifications,
- * and "back to landing" all live inside the HistoryDrawer now â€”
- * keeping the conversation chrome quiet and symmetric.
+ * ChatHeader — Refined, cinematic header.
+ * Stripped to three elements: history (left) · Satya wordmark (center) · call & new chat (right).
+ * The breathing dot anchors the room; identity and notifications
+ * live inside the HistoryDrawer — keeping the conversation chrome quiet and symmetric.
  */
 
 interface ChatHeaderProps {
@@ -48,7 +47,7 @@ export default function ChatHeader({ onClear, onHistoryOpen, onSignInClick, onEa
   }, [confirming, onClear]);
 
   return (
-    <header className="relative flex shrink-0 items-center justify-between px-4 py-3.5 sm:px-5 sm:py-4 md:px-6 md:py-5">
+    <header className="relative flex shrink-0 items-center justify-between px-4 pb-3 pt-[max(0.875rem,env(safe-area-inset-top))] sm:px-5 sm:pb-4 sm:pt-[max(1rem,env(safe-area-inset-top))] md:px-6 md:pb-5 md:pt-[max(1.25rem,env(safe-area-inset-top))]">
       {/* Left — history (icon only, the gateway to identity & settings) */}
       <div className="flex items-center">
         {!loading && isAuthenticated && onHistoryOpen ? (

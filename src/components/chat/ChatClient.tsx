@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, useCallback, useRef, useEffect, useMemo } from "react";
+import dynamic from "next/dynamic";
 import { Message } from "@/lib/types";
 import {
   generateId,
@@ -79,16 +80,21 @@ import {
 } from "@/lib/chat-background-tasks";
 import { useAuth } from "@/components/AuthProvider";
 import { usePhoneCall } from "@/hooks/usePhoneCall";
+import { useVisualViewport } from "@/hooks/useVisualViewport";
+import { useNetworkStatus } from "@/hooks/useNetworkStatus";
+import { triggerHaptic } from "@/lib/haptics";
 import type { VoiceEmotion } from "@/lib/use-speech-recognition";
 import ChatHeader from "@/components/chat/ChatHeader";
 import ChatWindow from "@/components/chat/ChatWindow";
 import MessageBubble from "@/components/chat/MessageBubble";
 import ChatInput, { type VoiceNoteMeta } from "@/components/chat/ChatInput";
 import TypingIndicator from "@/components/chat/TypingIndicator";
-import HistoryDrawer from "@/components/chat/HistoryDrawer";
 import EmptyState from "@/components/chat/EmptyState";
-import AuthModal from "@/components/AuthModal";
-import PhoneCallModal from "@/components/chat/PhoneCallModal";
+
+// Lazy-load heavy secondary overlays so initial mobile boot stays crisp & fast
+const HistoryDrawer = dynamic(() => import("@/components/chat/HistoryDrawer"), { ssr: false });
+const AuthModal = dynamic(() => import("@/components/AuthModal"), { ssr: false });
+const PhoneCallModal = dynamic(() => import("@/components/chat/PhoneCallModal"), { ssr: false });
 
 function createGreeting(content: string): Message {
   return { id: "greeting", role: "assistant", content, timestamp: 0 };
@@ -144,6 +150,8 @@ function pickRandom(pool: string[]): string {
 }
 
 export default function ChatClient() {
+  useVisualViewport();
+  const { isOnline, justReconnected } = useNetworkStatus();
   const { user, session, isAuthenticated, loading: authLoading } = useAuth();
 
   const accessTokenRef = useRef<string | null>(null);
@@ -166,6 +174,7 @@ export default function ChatClient() {
   const [conversations, setConversations] = useState<ConversationSummary[]>([]);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [historyMounted, setHistoryMounted] = useState(false);
   const [authOpen, setAuthOpen] = useState(false);
   const [activeConvoId, setActiveConvoId] = useState<string | null>(null);
   const [loadingConvo, setLoadingConvo] = useState(false);
@@ -1547,42 +1556,76 @@ export default function ChatClient() {
   }, []);
 
   const dismissError = useCallback(() => setError(null), []);
-  const openHistory = useCallback(() => setHistoryOpen(true), []);
+  const openHistory = useCallback(() => {
+    setHistoryMounted(true);
+    setHistoryOpen(true);
+  }, []);
   const closeHistory = useCallback(() => setHistoryOpen(false), []);
   const openAuth = useCallback(() => setAuthOpen(true), []);
   const closeAuth = useCallback(() => setAuthOpen(false), []);
+  const handleToggleCall = useCallback(() => {
+    triggerHaptic("medium");
+    phoneCall.toggleCall();
+  }, [phoneCall]);
 
   const isFreshGreetingOnly = !isTyping && messages.length === 1 && messages[0].id === "greeting";
   const combinedCallError = phoneCall.speechRec.errorMessage || phoneCall.voicePlayer.voiceError;
 
   return (
-    <div className="animate-page-enter flex h-full flex-col overflow-hidden bg-her-bg">
+    <div className="her-app-shell animate-page-enter flex flex-col overflow-hidden bg-her-bg">
       <ChatHeader
         onClear={handleClear}
         onHistoryOpen={openHistory}
         onSignInClick={openAuth}
-        onEarbudOpen={phoneCall.toggleCall}
+        onEarbudOpen={handleToggleCall}
         isEarbudActive={phoneCall.isCallOpen}
         hasUnread={unreadIds.size > 0}
         accessToken={accessTokenRef.current}
       />
 
-      <HistoryDrawer
-        open={historyOpen}
-        onClose={closeHistory}
-        conversations={conversations}
-        activeConversationId={activeConvoId}
-        onSelectConversation={handleSelectConversation}
-        onRenameConversation={handleRenameConversation}
-        onDeleteConversation={handleDeleteConversation}
-        isAuthenticated={isAuthenticated}
-        loading={historyLoading}
-        unreadIds={unreadIds}
-        onSignInClick={openAuth}
-        accessToken={accessTokenRef.current}
-      />
+      {/* Non-intrusive connectivity banner for mobile PWA offline/reconnect states */}
+      {(!isOnline || justReconnected) && (
+        <div
+          role="status"
+          aria-live="polite"
+          className={`animate-fade-in mx-auto mb-1 flex shrink-0 items-center justify-center gap-2 rounded-full border px-3.5 py-1 text-[11px] tracking-[0.04em] transition-colors ${
+            !isOnline
+              ? "border-her-accent/25 bg-her-accent/[0.08] text-her-accent"
+              : "border-her-border/40 bg-her-surface/80 text-her-text-muted/80"
+          }`}
+        >
+          <span
+            aria-hidden="true"
+            className={`h-1.5 w-1.5 rounded-full ${
+              !isOnline ? "bg-her-accent animate-soft-pulse" : "bg-emerald-600/70"
+            }`}
+          />
+          <span>
+            {!isOnline
+              ? "you're offline — reconnect to talk with satya"
+              : "back online"}
+          </span>
+        </div>
+      )}
 
-      <AuthModal open={authOpen} onClose={closeAuth} />
+      {historyMounted && (
+        <HistoryDrawer
+          open={historyOpen}
+          onClose={closeHistory}
+          conversations={conversations}
+          activeConversationId={activeConvoId}
+          onSelectConversation={handleSelectConversation}
+          onRenameConversation={handleRenameConversation}
+          onDeleteConversation={handleDeleteConversation}
+          isAuthenticated={isAuthenticated}
+          loading={historyLoading}
+          unreadIds={unreadIds}
+          onSignInClick={openAuth}
+          accessToken={accessTokenRef.current}
+        />
+      )}
+
+      {authOpen && <AuthModal open={authOpen} onClose={closeAuth} />}
 
       {loadingConvo && (
         <div
@@ -1682,41 +1725,44 @@ export default function ChatClient() {
         onStop={handleStopGenerating}
         replyingTo={replyingTo}
         onCancelReply={cancelReply}
+        accessToken={accessTokenRef.current}
       />
 
-      <PhoneCallModal
-        isOpen={phoneCall.isCallOpen}
-        isMinimized={phoneCall.isCallMinimized}
-        callDuration={phoneCall.callDuration}
-        callStatus={phoneCall.callStatus}
-        onMinimize={phoneCall.minimizeCall}
-        onExpand={phoneCall.expandCall}
-        onEndCall={phoneCall.endCall}
-        isStreaming={isStreaming}
-        isTyping={isTyping}
-        isPlayingVoice={phoneCall.voicePlayer.isPlaying}
-        isSynthesizingVoice={phoneCall.voicePlayer.isSynthesizing}
-        currentVoiceSentence={phoneCall.voicePlayer.currentSentence}
-        onInterrupt={phoneCall.interruptHerInCall}
-        getVoiceBands={phoneCall.voicePlayer.getFrequencyBands}
-        getMicBands={phoneCall.speechRec.getMicFrequencyBands}
-        getMicVolume={phoneCall.speechRec.getMicVolume}
-        isListening={phoneCall.speechRec.isListening}
-        isUserSpeaking={phoneCall.speechRec.isUserSpeaking}
-        isTranscribing={phoneCall.speechRec.isTranscribing}
-        isMuted={phoneCall.isCallMuted}
-        onToggleMute={phoneCall.toggleCallMute}
-        isEarShieldActive={phoneCall.isEarShieldActive}
-        onToggleEarShield={phoneCall.toggleEarShield}
-        onDisableEarShield={phoneCall.disableEarShield}
-        userTranscript={phoneCall.speechRec.transcript}
-        micPermission={phoneCall.speechRec.micPermission}
-        errorMessage={combinedCallError}
-        onRequestMicPermission={phoneCall.speechRec.requestMicPermission}
-        startListening={phoneCall.speechRec.startListening}
-        submitTranscript={phoneCall.speechRec.submitTranscript}
-        unlockAudio={phoneCall.voicePlayer.unlockAudio}
-      />
+      {phoneCall.isCallOpen && (
+        <PhoneCallModal
+          isOpen={phoneCall.isCallOpen}
+          isMinimized={phoneCall.isCallMinimized}
+          callDuration={phoneCall.callDuration}
+          callStatus={phoneCall.callStatus}
+          onMinimize={phoneCall.minimizeCall}
+          onExpand={phoneCall.expandCall}
+          onEndCall={phoneCall.endCall}
+          isStreaming={isStreaming}
+          isTyping={isTyping}
+          isPlayingVoice={phoneCall.voicePlayer.isPlaying}
+          isSynthesizingVoice={phoneCall.voicePlayer.isSynthesizing}
+          currentVoiceSentence={phoneCall.voicePlayer.currentSentence}
+          onInterrupt={phoneCall.interruptHerInCall}
+          getVoiceBands={phoneCall.voicePlayer.getFrequencyBands}
+          getMicBands={phoneCall.speechRec.getMicFrequencyBands}
+          getMicVolume={phoneCall.speechRec.getMicVolume}
+          isListening={phoneCall.speechRec.isListening}
+          isUserSpeaking={phoneCall.speechRec.isUserSpeaking}
+          isTranscribing={phoneCall.speechRec.isTranscribing}
+          isMuted={phoneCall.isCallMuted}
+          onToggleMute={phoneCall.toggleCallMute}
+          isEarShieldActive={phoneCall.isEarShieldActive}
+          onToggleEarShield={phoneCall.toggleEarShield}
+          onDisableEarShield={phoneCall.disableEarShield}
+          userTranscript={phoneCall.speechRec.transcript}
+          micPermission={phoneCall.speechRec.micPermission}
+          errorMessage={combinedCallError}
+          onRequestMicPermission={phoneCall.speechRec.requestMicPermission}
+          startListening={phoneCall.speechRec.startListening}
+          submitTranscript={phoneCall.speechRec.submitTranscript}
+          unlockAudio={phoneCall.voicePlayer.unlockAudio}
+        />
+      )}
     </div>
   );
 }

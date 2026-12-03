@@ -12,9 +12,7 @@
  */
 
 import { computePipelineHash, logPipelineStage } from "../src/lib/pipeline-logger";
-import { isIncompleteSentence, formatMigrationAuditLog } from "../src/lib/provider";
-import * as fs from "fs";
-import * as path from "path";
+import { isIncompleteSentence } from "../src/lib/provider";
 
 process.env.HER_PROVIDER_DEBUG = "true";
 process.env.HER_MIGRATION_DEBUG = "true";

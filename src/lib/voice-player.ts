@@ -71,11 +71,13 @@ export class VoicePlayer {
     this.options = { ...this.options, ...options };
   }
 
-  public initAudioContext(): AudioContext {
+  public initAudioContext(): AudioContext | null {
+    if (typeof window === "undefined") return null;
     if (!this.audioCtx || this.audioCtx.state === "closed") {
       const AudioCtxClass =
         window.AudioContext ||
-        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (typeof AudioCtxClass !== "function") return null;
       this.audioCtx = new AudioCtxClass();
       this.analyser = this.audioCtx.createAnalyser();
       this.analyser.fftSize = 128;
@@ -114,6 +116,7 @@ export class VoicePlayer {
    */
   public async unlockAudio(): Promise<void> {
     const ctx = this.initAudioContext();
+    if (!ctx) return;
     if (ctx.state === "suspended") {
       await ctx.resume().catch(() => {});
     }
@@ -226,6 +229,7 @@ export class VoicePlayer {
       if (!arrayBuffer || arrayBuffer.byteLength === 0) return null;
 
       const ctx = this.initAudioContext();
+      if (!ctx) return null;
       if (ctx.state === "suspended") {
         await ctx.resume().catch(() => {});
       }
@@ -266,7 +270,7 @@ export class VoicePlayer {
     }
 
     const ctx = this.initAudioContext();
-    if (ctx.state === "suspended") {
+    if (ctx && ctx.state === "suspended") {
       await ctx.resume().catch(() => {});
     }
     if (mySession !== this.sessionId || signal?.aborted) return true;
@@ -276,11 +280,13 @@ export class VoicePlayer {
     const audio = new Audio();
     audio.src = objectUrl;
     audio.preload = "auto";
+    audio.setAttribute("playsinline", "true");
+    (audio as HTMLAudioElement & { playsInline?: boolean }).playsInline = true;
     this.activeAudioEl = audio;
     this.activeObjectUrl = objectUrl;
 
     try {
-      if (this.analyser) {
+      if (ctx && this.analyser) {
         const mediaSrcNode = ctx.createMediaElementSource(audio);
         mediaSrcNode.connect(this.analyser);
       }
@@ -488,12 +494,19 @@ export class VoicePlayer {
                   off += c.byteLength;
                 }
                 const ctx = this.initAudioContext();
-                if (ctx.state === "suspended") await ctx.resume().catch(() => {});
-                const audioBuffer = await ctx.decodeAudioData(merged.buffer.slice(0));
-                if (mySession !== this.sessionId) break;
-                await this.playBufferGapless(audioBuffer, current.text, mySession);
-                if (mySession !== this.sessionId) break;
-                this.options.onSentenceEnd?.(current.text);
+                if (!ctx) {
+                  this.options.onSentenceStart?.(current.text);
+                  await this.speakWithBrowserFallback(current.text, this.abortController?.signal);
+                  if (mySession !== this.sessionId) break;
+                  this.options.onSentenceEnd?.(current.text);
+                } else {
+                  if (ctx.state === "suspended") await ctx.resume().catch(() => {});
+                  const audioBuffer = await ctx.decodeAudioData(merged.buffer.slice(0));
+                  if (mySession !== this.sessionId) break;
+                  await this.playBufferGapless(audioBuffer, current.text, mySession);
+                  if (mySession !== this.sessionId) break;
+                  this.options.onSentenceEnd?.(current.text);
+                }
               }
             } else if (mySession === this.sessionId && !this.abortController?.signal.aborted) {
               this.options.onSentenceStart?.(current.text);
@@ -555,6 +568,7 @@ export class VoicePlayer {
   ): Promise<void> {
     if (mySession !== this.sessionId) return;
     const ctx = this.initAudioContext();
+    if (!ctx) return;
     if (ctx.state === "suspended") {
       await ctx.resume().catch(() => {});
     }
@@ -746,5 +760,26 @@ export class VoicePlayer {
 
   public isBusy(): boolean {
     return this.isPlaying || this.queue.length > 0;
+  }
+
+  /**
+   * Stops playback and closes the owned AudioContext cleanly on unmount
+   * so mobile browsers never hit hardware AudioContext limits.
+   */
+  public dispose(): void {
+    this.stop();
+    if (this.analyser) {
+      try {
+        this.analyser.disconnect();
+      } catch {}
+      this.analyser = null;
+      this.frequencyDataArray = null;
+    }
+    if (this.audioCtx) {
+      try {
+        this.audioCtx.close().catch(() => {});
+      } catch {}
+      this.audioCtx = null;
+    }
   }
 }

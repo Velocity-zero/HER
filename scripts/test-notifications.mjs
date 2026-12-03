@@ -72,7 +72,7 @@ async function main() {
       try {
         await webPush.sendNotification(
           firstWithPush.push_subscription,
-          JSON.stringify({ title: "HER", body: "smoke test ping 🔔", data: { url: "/chat" } }),
+          JSON.stringify({ title: "HER", body: "smoke test ping 🔔", data: { url: "/" } }),
           { TTL: 60 }
         );
         console.log("   ✓ Push delivered to provider (check device)");

@@ -63,6 +63,9 @@ export default function VoiceNotePlayer({
     if (!audioUrl) return;
 
     const audio = new Audio(audioUrl);
+    audio.preload = "metadata";
+    audio.setAttribute("playsinline", "true");
+    (audio as HTMLAudioElement & { playsInline?: boolean }).playsInline = true;
     audioRef.current = audio;
 
     const handleLoadedMetadata = () => {

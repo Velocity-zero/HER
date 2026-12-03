@@ -189,7 +189,6 @@ export async function POST(req: NextRequest) {
         firstSeed = Math.floor(Math.random() * 2_147_483_647);
         seed = firstSeed;
       } else if (firstSeed !== undefined) {
-        // eslint-disable-next-line no-bitwise
         seed = (firstSeed ^ 0x5a5a5a5a) >>> 0;
         // Clamp into i32 positive range expected by most providers.
         seed = seed % 2_147_483_647;

@@ -44,7 +44,7 @@ interface ChatWindowProps<T> {
    * so short conversations sit grounded at the bottom (WhatsApp / iMessage
    * feel) instead of floating at the top with empty space below.
    *
-   * Set to `false` for the landing/empty state where you want centered or
+   * Set to `false` for the fresh empty state where you want centered or
    * top-aligned UI to render naturally without being shoved to the bottom.
    * Default: `true`.
    */
@@ -210,7 +210,7 @@ export default function ChatWindow<T>({
         Bottom-anchor wrapper: `min-h-full` makes the content at least as tall
         as the scroller; `justify-end` pushes children to the bottom when they
         don't fill it. Once content overflows, scrolling works normally.
-        The empty/landing state passes `anchorToBottom={false}` so it can
+        The fresh empty state passes `anchorToBottom={false}` so it can
         center its own UI without being shoved against the input bar.
       */}
       <div

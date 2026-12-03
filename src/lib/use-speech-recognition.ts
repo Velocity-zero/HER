@@ -360,10 +360,23 @@ export function useSpeechRecognition({
 
       const AudioCtxClass =
         window.AudioContext ||
-        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (typeof AudioCtxClass !== "function") {
+        // Web Audio unavailable (e.g. restricted WebView / Lockdown Mode) — keep mic stream granted cleanly without throwing
+        return;
+      }
       const audioCtx = new AudioCtxClass();
       localAudioCtx = audioCtx;
       audioCtxRef.current = audioCtx;
+
+      // Auto-recover if iOS Safari interrupts/suspends the mic AudioContext mid-call
+      audioCtx.addEventListener?.("statechange", () => {
+        if (sessionGenRef.current !== gen || !streamRef.current) return;
+        const st = audioCtx.state as string;
+        if (st === "suspended" || st === "interrupted") {
+          audioCtx.resume().catch(() => {});
+        }
+      });
 
       if (audioCtx.state === "suspended") {
         await audioCtx.resume().catch(() => {});
@@ -755,16 +768,29 @@ export function useSpeechRecognition({
 
   /**
    * Resumes the mic AudioContext if mobile OS/Safari suspended or interrupted it
-   * (e.g. returning to the tab mid-call or recovering from a brief audio interruption).
+   * (e.g. returning to the tab mid-call or recovering from a brief audio interruption),
+   * and transparently recovers if iOS killed the underlying microphone track while backgrounded.
    */
   const resumeAudioContext = useCallback(() => {
+    const stream = streamRef.current;
+    if (stream) {
+      const tracks = stream.getAudioTracks();
+      if (tracks.length > 0 && tracks.every((t) => t.readyState === "ended")) {
+        stopListening();
+        void startListening();
+        return;
+      }
+    }
     const ctx = audioCtxRef.current;
     if (!ctx || ctx.state === "closed") return;
     const state = ctx.state as string;
     if (state === "suspended" || state === "interrupted") {
       ctx.resume().catch(() => {});
     }
-  }, []);
+    if (sileroVadRef.current && !sileroVadRef.current.listening && streamRef.current) {
+      sileroVadRef.current.start().catch(() => {});
+    }
+  }, [stopListening, startListening]);
 
   useEffect(() => {
     return () => {

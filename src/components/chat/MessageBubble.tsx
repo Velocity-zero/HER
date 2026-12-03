@@ -174,6 +174,8 @@ function MessageBubbleInner({
   const hideTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const emojiHideTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const longPressTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const copiedTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const highlightTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const longPressFired = useRef(false);
 
   // Clean up timers on unmount to avoid stray state updates
@@ -182,6 +184,8 @@ function MessageBubbleInner({
       if (hideTimer.current) clearTimeout(hideTimer.current);
       if (emojiHideTimer.current) clearTimeout(emojiHideTimer.current);
       if (longPressTimer.current) clearTimeout(longPressTimer.current);
+      if (copiedTimer.current) clearTimeout(copiedTimer.current);
+      if (highlightTimer.current) clearTimeout(highlightTimer.current);
     };
   }, []);
 
@@ -265,7 +269,8 @@ function MessageBubbleInner({
     if (!message.content || message.content === "(shared a photo)") return;
     navigator.clipboard?.writeText(message.content).catch(() => {});
     setCopied(true);
-    setTimeout(() => setCopied(false), 1500);
+    if (copiedTimer.current) clearTimeout(copiedTimer.current);
+    copiedTimer.current = setTimeout(() => setCopied(false), 1500);
     if (isTouchDevice() && navigator.vibrate) navigator.vibrate(8);
   }, [message.content]);
 
@@ -313,7 +318,8 @@ function MessageBubbleInner({
     if (el) {
       el.scrollIntoView({ behavior: "smooth", block: "center" });
       el.classList.add("reply-highlight");
-      setTimeout(() => el.classList.remove("reply-highlight"), 1200);
+      if (highlightTimer.current) clearTimeout(highlightTimer.current);
+      highlightTimer.current = setTimeout(() => el.classList.remove("reply-highlight"), 1200);
     }
   }, [message.replyTo]);
 
@@ -601,7 +607,7 @@ function MessageBubbleInner({
               }}
               rows={Math.max(2, editContent.split("\n").length)}
               autoFocus
-              className="w-full resize-none bg-transparent text-[13.5px] leading-[1.7] tracking-[0.005em] text-her-text outline-none sm:text-[14.5px] sm:leading-[1.75]"
+              className="w-full resize-none bg-transparent text-[16px] leading-[1.6] tracking-[0.005em] text-her-text outline-none sm:text-[14.5px] sm:leading-[1.75]"
             />
             <div className="flex items-center justify-end gap-2">
               <button
@@ -757,10 +763,10 @@ function MessageBubbleInner({
                 setShowEmojiTray(false);
               }
             }}
-            className={`animate-emoji-tray z-50 flex items-center gap-0.5 rounded-full border border-her-border/20 bg-white/95 px-1.5 py-1 shadow-[0_4px_20px_rgba(0,0,0,0.08),0_0_0_0.5px_rgba(0,0,0,0.04)] backdrop-blur-sm ${
+            className={`animate-emoji-tray z-50 flex max-w-[calc(100vw-24px)] items-center gap-0.5 overflow-x-auto rounded-full border border-her-border/20 bg-white/95 px-1.5 py-1 shadow-[0_4px_20px_rgba(0,0,0,0.08),0_0_0_0.5px_rgba(0,0,0,0.04)] backdrop-blur-sm ${
               isUser
-                ? "absolute -top-11 right-0 sm:static sm:mt-1 sm:self-end sm:mr-1"
-                : "absolute -top-11 left-0 sm:static sm:mt-1 sm:self-start sm:ml-1"
+                ? "absolute -top-12 right-0 sm:static sm:mt-1 sm:max-w-none sm:self-end sm:mr-1"
+                : "absolute -top-12 left-0 sm:static sm:mt-1 sm:max-w-none sm:self-start sm:ml-1"
             }`}
           >
             {REACTION_EMOJIS.map((emoji) => {
@@ -927,9 +933,9 @@ function MessageBubbleInner({
         </div>
       )}
 
-      {/* Desktop action row for HER messages — reply and listen buttons, visible on hover or while speaking */}
+      {/* Action row for HER messages — listen accessible everywhere; reply on desktop hover (mobile uses swipe-right) */}
       {!isUser && !isStreaming && !isThinkingState && !isDeleted && (
-        <div className="animate-fade-in mt-1 hidden items-center gap-1 sm:flex self-start ml-1">
+        <div className="animate-fade-in mt-1 flex items-center gap-1 self-start ml-1">
           {onSpeak && hasText && (
             <button
               type="button"
@@ -941,10 +947,10 @@ function MessageBubbleInner({
                   onSpeak(message.content);
                 }
               }}
-              className={`flex items-center gap-1 rounded-full px-2.5 py-1 text-[10px] tracking-[0.03em] transition-all duration-200 active:scale-[0.94] ${
+              className={`flex min-h-[36px] items-center gap-1 rounded-full px-2.5 py-1 text-[10.5px] tracking-[0.03em] transition-all duration-200 active:scale-[0.94] sm:min-h-0 sm:text-[10px] ${
                 isSpeaking || isLoadingVoice
                   ? "bg-her-accent/15 text-her-accent font-medium"
-                  : "text-her-text-muted/45 hover:bg-her-surface/60 hover:text-her-text-muted/70"
+                  : "text-her-text-muted/50 hover:bg-her-surface/60 hover:text-her-text-muted/75"
               }`}
               aria-label={isSpeaking ? "Stop voice" : isLoadingVoice ? "Loading voice, click to cancel" : "Listen to this message"}
               title={isSpeaking ? "Stop voice" : isLoadingVoice ? "Preparing voice… click to cancel" : "Listen to Satya"}
@@ -974,7 +980,7 @@ function MessageBubbleInner({
             <button
               type="button"
               onClick={(e) => { e.stopPropagation(); onReply!(message); setShowReplyBtn(false); setShowEmojiTray(false); }}
-              className="flex items-center gap-1 rounded-full px-2.5 py-1 text-[10px] tracking-[0.03em] text-her-text-muted/35 transition-all duration-200 hover:bg-her-surface/60 hover:text-her-text-muted/55 active:scale-[0.94]"
+              className="hidden items-center gap-1 rounded-full px-2.5 py-1 text-[10px] tracking-[0.03em] text-her-text-muted/35 transition-all duration-200 hover:bg-her-surface/60 hover:text-her-text-muted/55 active:scale-[0.94] sm:flex"
               aria-label="Reply to this message"
             >
               <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="currentColor" className="h-3 w-3 -scale-x-100">

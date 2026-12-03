@@ -11,11 +11,9 @@ import NotificationSettings from "@/components/chat/NotificationSettings";
  * Features:
  *   - Identity strip (user chip + sign out, or sign-in pill for guests)
  *   - Notifications row (opens push settings)
- *   - New chat button
  *   - Conversation list with date grouping (Today / Yesterday / Older)
  *   - Inline rename via "…" menu
  *   - Delete with inline confirmation
- *   - Footer "back to landing" link
  */
 
 interface HistoryDrawerProps {
@@ -125,9 +123,9 @@ export default function HistoryDrawer({
 
   // Focus rename input when entering rename mode
   useEffect(() => {
-    if (renamingId) {
-      setTimeout(() => renameRef.current?.focus(), 50);
-    }
+    if (!renamingId) return;
+    const timer = setTimeout(() => renameRef.current?.focus(), 50);
+    return () => clearTimeout(timer);
   }, [renamingId]);
 
   // Focus trap + Escape key handler + restore focus on close
@@ -136,10 +134,13 @@ export default function HistoryDrawer({
       // Store the previously focused element to restore later
       previousFocusRef.current = document.activeElement as HTMLElement | null;
       // Focus the drawer after transition
-      setTimeout(() => drawerRef.current?.focus(), 100);
-    } else {
+      const timer = setTimeout(() => drawerRef.current?.focus(), 100);
+      return () => clearTimeout(timer);
+    } else if (previousFocusRef.current) {
       // Restore focus when drawer closes
-      setTimeout(() => previousFocusRef.current?.focus(), 310);
+      const el = previousFocusRef.current;
+      const timer = setTimeout(() => el?.focus(), 310);
+      return () => clearTimeout(timer);
     }
   }, [open]);
 
@@ -319,7 +320,7 @@ export default function HistoryDrawer({
             }}
             onBlur={commitRename}
             disabled={isBusy}
-            className="w-full rounded-lg border border-her-border/40 bg-her-bg px-2.5 py-1.5 text-[12px] text-her-text/80 outline-none transition-colors focus:border-her-accent/30"
+            className="w-full rounded-lg border border-her-border/40 bg-her-bg px-2.5 py-2 text-[16px] text-her-text/80 outline-none transition-colors focus:border-her-accent/30 sm:py-1.5 sm:text-[12px]"
             maxLength={80}
             placeholder="conversation name"
           />
@@ -364,7 +365,7 @@ export default function HistoryDrawer({
             e.stopPropagation();
             toggleMenu(convo.id);
           }}
-          className={`mr-1.5 mt-2.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-full transition-all duration-200 focus-visible:text-her-text-muted/80 ${
+          className={`mr-0.5 mt-1 flex h-11 w-11 shrink-0 items-center justify-center rounded-full transition-all duration-200 focus-visible:text-her-text-muted/80 sm:mr-1.5 sm:mt-2 sm:h-8 sm:w-8 ${
             isMenuOpen
               ? "text-her-text-muted/80 bg-her-surface/80"
               : "text-her-text-muted/45 sm:text-her-text-muted/0 sm:group-hover:text-her-text-muted/55 hover:!text-her-text-muted/80"
@@ -383,10 +384,10 @@ export default function HistoryDrawer({
 
         {/* Dropdown menu */}
         {isMenuOpen && (
-          <div className="animate-fade-in absolute right-1.5 top-10 z-10 min-w-[120px] rounded-xl border border-her-border/30 bg-her-bg py-1 shadow-md">
+          <div className="animate-fade-in absolute right-1.5 top-11 z-10 min-w-[132px] rounded-xl border border-her-border/30 bg-her-bg py-1 shadow-md">
             <button
               onClick={() => startRename(convo)}
-              className="flex w-full items-center gap-2 px-3.5 py-2 text-[11px] tracking-[0.04em] text-her-text-muted/60 transition-colors hover:bg-her-surface/50 hover:text-her-text-muted/80"
+              className="flex min-h-[44px] w-full items-center gap-2 px-3.5 py-2 text-[11px] tracking-[0.04em] text-her-text-muted/65 transition-colors hover:bg-her-surface/50 hover:text-her-text-muted/85 sm:min-h-[36px]"
             >
               <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="currentColor" className="h-3 w-3">
                 <path d="M13.488 2.513a1.75 1.75 0 00-2.475 0L3.05 10.476a.75.75 0 00-.188.349l-.816 3.063a.75.75 0 00.92.92l3.062-.816a.75.75 0 00.35-.188l7.962-7.963a1.75 1.75 0 000-2.475l-.853-.853zM11.72 3.22a.25.25 0 01.354 0l.853.853a.25.25 0 010 .354L12 5.354 10.646 4l.927-.927l.146-.146v-.001z" />
@@ -395,7 +396,7 @@ export default function HistoryDrawer({
             </button>
             <button
               onClick={() => startDelete(convo.id)}
-              className="flex w-full items-center gap-2 px-3.5 py-2 text-[11px] tracking-[0.04em] text-her-accent/60 transition-colors hover:bg-her-accent/[0.05] hover:text-her-accent/80"
+              className="flex min-h-[44px] w-full items-center gap-2 px-3.5 py-2 text-[11px] tracking-[0.04em] text-her-accent/65 transition-colors hover:bg-her-accent/[0.05] hover:text-her-accent/85 sm:min-h-[36px]"
             >
               <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="currentColor" className="h-3 w-3">
                 <path fillRule="evenodd" d="M5 3.25V4H2.75a.75.75 0 000 1.5h.3l.815 8.15A1.5 1.5 0 005.357 15h5.285a1.5 1.5 0 001.493-1.35l.815-8.15h.3a.75.75 0 000-1.5H11v-.75A2.25 2.25 0 008.75 1h-1.5A2.25 2.25 0 005 3.25zm2.25-.75a.75.75 0 00-.75.75V4h3v-.75a.75.75 0 00-.75-.75h-1.5zM6.05 6a.75.75 0 01.787.713l.275 5.5a.75.75 0 01-1.498.075l-.275-5.5A.75.75 0 016.05 6zm3.9 0a.75.75 0 01.712.788l-.275 5.5a.75.75 0 01-1.498-.075l.275-5.5A.75.75 0 019.95 6z" clipRule="evenodd" />
@@ -447,7 +448,7 @@ export default function HistoryDrawer({
           </div>
           <button
             onClick={onClose}
-            className="flex h-8 w-8 items-center justify-center rounded-full text-her-text-muted/30 transition-colors hover:text-her-text-muted/60"
+            className="flex h-11 w-11 -mr-2 items-center justify-center rounded-full text-her-text-muted/40 transition-colors hover:text-her-text-muted/70"
             aria-label="Close history"
           >
             <svg
@@ -473,7 +474,7 @@ export default function HistoryDrawer({
               </div>
               <button
                 onClick={signOut}
-                className="shrink-0 rounded-full px-2 py-0.5 text-[10px] tracking-[0.08em] text-her-text-muted/35 transition-colors duration-300 hover:text-her-accent/70"
+                className="min-h-[44px] shrink-0 rounded-full px-2.5 py-1 text-[10.5px] tracking-[0.08em] text-her-text-muted/45 transition-colors duration-300 hover:text-her-accent/75 sm:min-h-[32px]"
                 aria-label="Sign out"
               >
                 sign out
@@ -486,7 +487,7 @@ export default function HistoryDrawer({
                 onSignInClick?.();
               }}
               aria-label="Sign in"
-              className="flex w-full items-center justify-center gap-2 rounded-xl border border-her-border/25 bg-her-surface/20 px-3.5 py-2.5 text-[11px] tracking-[0.06em] text-her-text-muted/65 transition-all duration-300 hover:border-her-accent/25 hover:bg-her-accent/[0.04] hover:text-her-text active:scale-[0.98]"
+              className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl border border-her-border/25 bg-her-surface/20 px-3.5 py-2.5 text-[11px] tracking-[0.06em] text-her-text-muted/65 transition-all duration-300 hover:border-her-accent/25 hover:bg-her-accent/[0.04] hover:text-her-text active:scale-[0.98]"
             >
               <div className="animate-breathe h-[6px] w-[6px] rounded-full bg-her-accent/50" />
               sign in
@@ -500,7 +501,7 @@ export default function HistoryDrawer({
             <button
               onClick={() => setNotifyOpen(true)}
               aria-label="Notification settings"
-              className="flex w-full items-center gap-2 rounded-xl px-3.5 py-2 text-[11px] tracking-[0.06em] text-her-text-muted/40 transition-all duration-300 hover:bg-her-surface/25 hover:text-her-text-muted/65 active:scale-[0.98]"
+              className="flex min-h-[44px] w-full items-center gap-2 rounded-xl px-3.5 py-2 text-[11px] tracking-[0.06em] text-her-text-muted/50 transition-all duration-300 hover:bg-her-surface/25 hover:text-her-text-muted/75 active:scale-[0.98]"
             >
               <svg
                 xmlns="http://www.w3.org/2000/svg"

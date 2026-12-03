@@ -2,14 +2,36 @@
   "name": "Satyabhama — Your AI Companion",
   "short_name": "Satya",
   "id": "/",
+  "lang": "en",
+  "dir": "ltr",
   "description": "Satyabhama (Satya) — an emotionally intelligent AI companion. Warm, intimate, and always here for you.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
+  "display_override": ["standalone", "minimal-ui"],
   "orientation": "portrait",
   "background_color": "#F7F2EA",
   "theme_color": "#F7F2EA",
+  "prefer_related_applications": false,
+  "launch_handler": {
+    "client_mode": ["focus-existing", "auto"]
+  },
   "categories": ["lifestyle", "social"],
+  "shortcuts": [
+    {
+      "name": "Open Chat",
+      "short_name": "Chat",
+      "description": "Talk with Satya",
+      "url": "/",
+      "icons": [
+        {
+          "src": "/icons/icon-192x192.png?v=5",
+          "sizes": "192x192",
+          "type": "image/png"
+        }
+      ]
+    }
+  ],
   "icons": [
     {
       "src": "/icons/favicon-32x32.png?v=5",

@@ -429,6 +429,7 @@ export async function ruleBrokenReactions(
 export async function ruleSummaryDrift(
   _ctx: RuleContext,
 ): Promise<{ result: RuleResult; repairs: RepairAction[] }> {
+  void _ctx;
   return runRule("summary_drift", async () => {
     return {
       findings: [

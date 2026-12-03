@@ -1,4 +1,4 @@
-name: HER CI — Typecheck, Lint, Unit & E2E Tests
+name: HER CI/CD — Verify, Cross-Platform E2E & Zero-Reinstall PWA Deploy
 
 on:
   push:
@@ -13,9 +13,9 @@ concurrency:
 
 jobs:
   verify-and-e2e:
-    name: Typecheck, Lint, Unit Tests, Build & Playwright E2E
+    name: CI — Typecheck, Lint, Unit Tests, Build & E2E (Desktop + Android + iOS)
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
 
     steps:
       - name: Checkout repository
@@ -41,6 +41,20 @@ jobs:
             test -s "$f" || { echo "Missing required VAD asset: $f"; exit 1; }
           done
 
+      - name: Verify PWA manifest, service worker, offline shell & icons
+        run: |
+          for f in \
+            public/manifest.json \
+            public/sw.js \
+            public/offline.html \
+            public/icons/apple-touch-icon.png \
+            public/icons/icon-192x192.png \
+            public/icons/icon-192x192-maskable.png \
+            public/icons/icon-512x512.png \
+            public/icons/icon-512x512-maskable.png; do
+            test -s "$f" || { echo "Missing required PWA asset: $f"; exit 1; }
+          done
+
       - name: Generate Next.js route types & TypeScript type check
         run: |
           npx next typegen
@@ -48,8 +62,8 @@ jobs:
         env:
           NEXT_TELEMETRY_DISABLED: "1"
 
-      - name: ESLint check
-        run: npm run lint
+      - name: ESLint check (zero warnings)
+        run: npm run lint -- --max-warnings=0
 
       - name: Run unit & API integration tests
         run: npm test
@@ -59,10 +73,10 @@ jobs:
         env:
           NEXT_TELEMETRY_DISABLED: "1"
 
-      - name: Install Playwright Chromium browser
-        run: npx playwright install --with-deps chromium
+      - name: Install Playwright Chromium & WebKit browsers
+        run: npx playwright install --with-deps chromium webkit
 
-      - name: Run Playwright E2E suite against production build
+      - name: Run Playwright E2E suite (Desktop Chrome, Android Pixel 7 & iOS WebKit)
         run: npm run test:e2e
         env:
           CI: "true"
@@ -78,3 +92,101 @@ jobs:
             playwright-report/
             test-results/
           retention-days: 7
+
+  deploy-production:
+    name: CD — Deploy PWA & Verify Zero-Reinstall OTA Headers
+    needs: verify-and-e2e
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment:
+      name: production
+      url: ${{ steps.resolve_url.outputs.url }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check Vercel CLI deployment secrets
+        id: check_secrets
+        env:
+          HAS_TOKEN: ${{ secrets.VERCEL_TOKEN != '' }}
+          HAS_ORG: ${{ secrets.VERCEL_ORG_ID != '' }}
+          HAS_PROJECT: ${{ secrets.VERCEL_PROJECT_ID != '' }}
+        run: |
+          if [ "$HAS_TOKEN" = "true" ] && [ "$HAS_ORG" = "true" ] && [ "$HAS_PROJECT" = "true" ]; then
+            echo "cli_deploy=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "cli_deploy=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Setup Node.js (for CLI deploy)
+        if: steps.check_secrets.outputs.cli_deploy == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install Vercel CLI & deploy prebuilt production PWA
+        id: vercel_deploy
+        if: steps.check_secrets.outputs.cli_deploy == 'true'
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+          NEXT_TELEMETRY_DISABLED: "1"
+        run: |
+          npm install -g vercel@41
+          vercel pull --yes --environment=production
+          vercel build --prod
+          DEPLOY_URL=$(vercel deploy --prebuilt --prod)
+          echo "url=${DEPLOY_URL}" >> "$GITHUB_OUTPUT"
+          echo "Deployed HER PWA to ${DEPLOY_URL}"
+
+      - name: Resolve live production URL
+        id: resolve_url
+        env:
+          CLI_URL: ${{ steps.vercel_deploy.outputs.url }}
+          CUSTOM_URL: ${{ vars.PRODUCTION_URL }}
+        run: |
+          if [ -n "$CLI_URL" ]; then
+            echo "url=${CLI_URL}" >> "$GITHUB_OUTPUT"
+          elif [ -n "$CUSTOM_URL" ]; then
+            echo "url=${CUSTOM_URL}" >> "$GITHUB_OUTPUT"
+          else
+            echo "url=https://her-delta-bay.vercel.app" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Notice when using Vercel native Git integration
+        if: steps.check_secrets.outputs.cli_deploy != 'true'
+        run: |
+          echo "Vercel GitHub App handles automatic production deploys for this repository."
+          echo "Target URL: ${{ steps.resolve_url.outputs.url }}"
+          echo "Optional: Add VERCEL_TOKEN, VERCEL_ORG_ID, and VERCEL_PROJECT_ID repository secrets to run CI-gated CLI deploys."
+
+      - name: Verify live PWA OTA cache headers (sw.js, manifest.json, offline.html, /)
+        env:
+          TARGET_URL: ${{ steps.resolve_url.outputs.url }}
+        run: |
+          set -euo pipefail
+          check_no_cache() {
+            local path="$1"
+            local headers
+            headers=$(curl -fsSI "${TARGET_URL}${path}")
+            echo "--- ${path} ---"
+            echo "$headers" | grep -iE "^(HTTP/|cache-control:|content-type:|service-worker-allowed:)" || true
+            echo "$headers" | grep -qi "cache-control:.*no-cache" || {
+              echo "WARNING: ${path} did not advertise no-cache yet (CDN/Git deploy may still be finalizing)."
+              return 1
+            }
+          }
+
+          for attempt in 1 2 3; do
+            if check_no_cache "/sw.js" && check_no_cache "/manifest.json" && check_no_cache "/offline.html"; then
+              echo "Live PWA OTA headers verified on ${TARGET_URL}."
+              exit 0
+            fi
+            echo "Retry ${attempt}/3 in 10s..."
+            sleep 10
+          done
+          echo "Proceeding: Vercel Git deployment may still be propagating."

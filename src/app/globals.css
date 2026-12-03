@@ -41,9 +41,10 @@
 
 html {
   scroll-behavior: smooth;
-  /* Stable viewport height for mobile — prevents layout shifts from browser chrome */
+  /* Stable dynamic viewport height for mobile — prevents browser chrome & keyboard shifts */
   height: 100%;
   height: -webkit-fill-available;
+  height: 100dvh;
 }
 
 body {
@@ -60,8 +61,16 @@ body {
   touch-action: pan-x pan-y;
   height: 100%;
   height: -webkit-fill-available;
-  /* Safe area padding for notched/cutout devices */
-  padding: env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left);
+  height: 100dvh;
+  /* Horizontal safe area padding for landscape cutouts; top/bottom handled per-surface to prevent double-insets */
+  padding: 0 env(safe-area-inset-right) 0 env(safe-area-inset-left);
+}
+
+/* Primary app shell synced to visualViewport on iOS/Android when soft keyboard opens */
+.her-app-shell {
+  height: 100%;
+  height: 100dvh;
+  height: var(--app-height, 100dvh);
 }
 
 /* ── PWA Standalone Mode ─────────────────────────────────── */
@@ -85,9 +94,11 @@ body {
 
 /* ── Touch Chrome Prevention ─────────────────────────────── */
 
-button, a {
+button, a, header, nav {
   touch-action: manipulation;
   -webkit-touch-callout: none;
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 /* ── Scrollbar ──────────────────────────────────────────────── */

@@ -38,6 +38,7 @@ export default function NotificationSettings({
   const [saving, setSaving] = useState(false);
   const [pushError, setPushError] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [iosNeedsInstall, setIosNeedsInstall] = useState(false);
 
   // Close on Escape key
   useEffect(() => {
@@ -81,6 +82,15 @@ export default function NotificationSettings({
       .catch(() => {});
 
     // Reflect real subscription state, not just OS permission.
+    const ua = navigator.userAgent || "";
+    const isIos =
+      /iPad|iPhone|iPod/.test(ua) ||
+      (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+    const isStandalone =
+      window.matchMedia?.("(display-mode: standalone)").matches ||
+      Boolean((navigator as unknown as { standalone?: boolean }).standalone);
+    setIosNeedsInstall(isIos && !isStandalone);
+
     if ("Notification" in window && "serviceWorker" in navigator) {
       setPermissionState(Notification.permission);
       if (Notification.permission !== "granted") {
@@ -261,6 +271,13 @@ export default function NotificationSettings({
 
         {settings.notifications_enabled && (
           <>
+            {/* iOS Safari non-standalone guidance (iOS 16.4+ requires Add to Home Screen for Web Push) */}
+            {!pushEnabled && permissionState === "unsupported" && iosNeedsInstall && (
+              <div className="mb-4 rounded-xl border border-her-border/25 bg-her-surface/40 px-3.5 py-3 text-[11px] leading-relaxed text-her-text-muted/70">
+                on iPhone &amp; iPad, tap <strong className="font-medium text-her-text/80">Share → Add to Home Screen</strong>, then open Satya from your home screen to enable push notifications.
+              </div>
+            )}
+
             {/* Push notifications */}
             {!pushEnabled && permissionState === "denied" && (
               <div className="mb-4 rounded-xl border border-her-border/25 bg-her-surface/40 px-3 py-2.5 text-[11px] leading-relaxed text-her-text-muted/65">
@@ -271,7 +288,7 @@ export default function NotificationSettings({
             {!pushEnabled && permissionState !== "denied" && permissionState !== "unsupported" && (
               <button
                 onClick={enablePush}
-                className="mb-4 w-full rounded-xl bg-her-accent/10 py-2.5 text-[11px] tracking-[0.08em] text-her-accent/80 hover:bg-her-accent/15 transition-colors"
+                className="mb-4 min-h-[44px] w-full rounded-xl bg-her-accent/10 py-2.5 text-[11px] tracking-[0.08em] text-her-accent/85 hover:bg-her-accent/15 active:scale-[0.98] transition-all"
               >
                 enable push notifications
               </button>
@@ -284,7 +301,7 @@ export default function NotificationSettings({
                 </span>
                 <button
                   onClick={disablePush}
-                  className="text-[10px] tracking-[0.06em] text-her-text-muted/45 hover:text-her-accent/70 transition-colors"
+                  className="min-h-[44px] px-2 text-[10.5px] tracking-[0.06em] text-her-text-muted/50 hover:text-her-accent/75 transition-colors"
                 >
                   disable
                 </button>
@@ -313,14 +330,14 @@ export default function NotificationSettings({
                   type="time"
                   value={settings.quiet_hours_start}
                   onChange={(e) => save({ quiet_hours_start: e.target.value })}
-                  className="rounded-lg bg-her-text-muted/5 px-2.5 py-1.5 text-[12px] text-her-text-muted/70 border border-her-text-muted/10 outline-none focus:border-her-accent/30"
+                  className="min-h-[44px] rounded-lg bg-her-text-muted/5 px-2.5 py-1.5 text-[16px] text-her-text-muted/75 border border-her-text-muted/10 outline-none focus:border-her-accent/30 sm:min-h-0 sm:text-[12px]"
                 />
                 <span className="text-[11px] text-her-text-muted/30">to</span>
                 <input
                   type="time"
                   value={settings.quiet_hours_end}
                   onChange={(e) => save({ quiet_hours_end: e.target.value })}
-                  className="rounded-lg bg-her-text-muted/5 px-2.5 py-1.5 text-[12px] text-her-text-muted/70 border border-her-text-muted/10 outline-none focus:border-her-accent/30"
+                  className="min-h-[44px] rounded-lg bg-her-text-muted/5 px-2.5 py-1.5 text-[16px] text-her-text-muted/75 border border-her-text-muted/10 outline-none focus:border-her-accent/30 sm:min-h-0 sm:text-[12px]"
                 />
               </div>
             </div>

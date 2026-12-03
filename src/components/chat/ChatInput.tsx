@@ -2,8 +2,9 @@
 
 import { useEffect, useRef, useState, useCallback, KeyboardEvent, ChangeEvent } from "react";
 import type { ReplyRef } from "@/lib/types";
-import { isTouchDevice } from "@/lib/utils";
+import { authFetch, isTouchDevice } from "@/lib/utils";
 import { setAppBusyForReload } from "@/lib/sw-reload-guard";
+import { triggerHaptic } from "@/lib/haptics";
 
 /**
  * ChatInput — Premium warm conversational composer.
@@ -41,6 +42,33 @@ interface ChatInputProps {
   replyingTo?: ReplyRef | null;
   /** Called to dismiss the reply quote */
   onCancelReply?: () => void;
+  /** Optional Supabase access token for authenticated STT requests */
+  accessToken?: string | null;
+}
+
+/**
+ * Picks the best MediaRecorder audio MIME type supported by the current browser.
+ * Handles Android/Chrome (audio/webm;codecs=opus), Firefox (audio/ogg), and
+ * iOS Safari/WebKit (audio/mp4 / audio/mp4;codecs=mp4a.40.2) without throwing.
+ */
+function pickSupportedRecordingMimeType(): string | undefined {
+  if (typeof MediaRecorder === "undefined" || typeof MediaRecorder.isTypeSupported !== "function") {
+    return undefined;
+  }
+  const candidates = [
+    "audio/webm;codecs=opus",
+    "audio/webm",
+    "audio/mp4;codecs=mp4a.40.2",
+    "audio/mp4",
+    "audio/ogg;codecs=opus",
+  ];
+  return candidates.find((type) => {
+    try {
+      return MediaRecorder.isTypeSupported(type);
+    } catch {
+      return false;
+    }
+  });
 }
 
 /** Read a File as a base64 data URL. */
@@ -62,6 +90,7 @@ export default function ChatInput({
   onPrefillConsumed,
   replyingTo,
   onCancelReply,
+  accessToken,
 }: ChatInputProps) {
   const [value, setValue] = useState("");
   const [image, setImage] = useState<string | null>(null);
@@ -102,13 +131,25 @@ export default function ChatInput({
     return () => setAppBusyForReload("voice-recording", false);
   }, [isRecording, isTranscribingVoiceNote]);
 
-  // Clean up recording on unmount
+  // Clean up recording, AudioContext, and media tracks on unmount
   useEffect(() => {
     return () => {
       if (timerRef.current) clearInterval(timerRef.current);
       if (levelIntervalRef.current) clearInterval(levelIntervalRef.current);
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
+        try {
+          mediaRecorderRef.current.onstop = null;
+          mediaRecorderRef.current.stop();
+        } catch {}
+      }
+      if (audioContextRef.current) {
+        audioContextRef.current.close().catch(() => {});
+        audioContextRef.current = null;
+        analyserRef.current = null;
+      }
       if (streamRef.current) {
         streamRef.current.getTracks().forEach((track) => track.stop());
+        streamRef.current = null;
       }
     };
   }, []);
@@ -151,9 +192,11 @@ export default function ChatInput({
     }
 
     const duration = Math.max(1, recordingSeconds);
+    const resolvedMime = mr.mimeType || pickSupportedRecordingMimeType() || "audio/mp4";
+    triggerHaptic("light");
 
     mr.onstop = async () => {
-      const blob = new Blob(audioChunksRef.current, { type: mr.mimeType || "audio/webm" });
+      const blob = new Blob(audioChunksRef.current, { type: resolvedMime });
       cleanupRecordingTracks();
       setIsTranscribingVoiceNote(true);
 
@@ -161,11 +204,15 @@ export default function ChatInput({
         // Transcribe audio silently via server-side /api/stt without browser search chimes
         let transcriptText = "🎙️ Voice message";
         try {
-          const sttRes = await fetch("/api/stt", {
-            method: "POST",
-            headers: { "Content-Type": mr.mimeType || "audio/webm" },
-            body: blob,
-          });
+          const sttRes = await authFetch(
+            "/api/stt",
+            {
+              method: "POST",
+              headers: { "Content-Type": resolvedMime },
+              body: blob,
+            },
+            accessToken
+          );
           if (sttRes.ok) {
             const sttData = await sttRes.json();
             if (sttData.transcript && sttData.transcript.trim()) {
@@ -194,10 +241,15 @@ export default function ChatInput({
     };
 
     mr.stop();
-  }, [recordingSeconds, onSend, cleanupRecordingTracks, cancelRecordingVoiceNote]);
+  }, [recordingSeconds, onSend, accessToken, cleanupRecordingTracks, cancelRecordingVoiceNote]);
 
   const startRecordingVoiceNote = useCallback(async () => {
     if (disabled || isRecording) return;
+    if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
+      setImageError("voice notes aren't supported in this browser");
+      return;
+    }
+    triggerHaptic("medium");
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       streamRef.current = stream;
@@ -205,6 +257,9 @@ export default function ChatInput({
       try {
         const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
         const ctx = new AudioCtx();
+        if (ctx.state === "suspended") {
+          ctx.resume().catch(() => {});
+        }
         const src = ctx.createMediaStreamSource(stream);
         const analyser = ctx.createAnalyser();
         analyser.fftSize = 64;
@@ -222,13 +277,10 @@ export default function ChatInput({
         }, 80);
       } catch {}
 
-      const mimeType = MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
-        ? "audio/webm;codecs=opus"
-        : MediaRecorder.isTypeSupported("audio/ogg;codecs=opus")
-        ? "audio/ogg;codecs=opus"
-        : "audio/webm";
-
-      const mr = new MediaRecorder(stream, { mimeType });
+      const supportedMime = pickSupportedRecordingMimeType();
+      const mr = supportedMime
+        ? new MediaRecorder(stream, { mimeType: supportedMime })
+        : new MediaRecorder(stream);
       mediaRecorderRef.current = mr;
       audioChunksRef.current = [];
 
@@ -280,6 +332,7 @@ export default function ChatInput({
     const trimmed = value.trim();
     if ((!trimmed && !image) || disabled || isGenerating || isTranscribingVoiceNote) return;
 
+    triggerHaptic("light");
     onSend(trimmed, image ?? undefined);
     setValue("");
     setImage(null);
@@ -359,9 +412,9 @@ export default function ChatInput({
               type="button"
               onClick={onCancelReply}
               aria-label="Cancel reply"
-              className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-her-text-muted/45 transition-colors duration-200 hover:bg-her-text/[0.06] hover:text-her-text-muted/75"
+              className="-mr-2 flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-her-text-muted/50 transition-colors duration-200 hover:bg-her-text/[0.06] hover:text-her-text-muted/80 sm:mr-0 sm:h-7 sm:w-7"
             >
-              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="currentColor" className="h-3 w-3">
+              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="currentColor" className="h-3.5 w-3.5 sm:h-3 sm:w-3">
                 <path d="M5.28 4.22a.75.75 0 00-1.06 1.06L6.94 8l-2.72 2.72a.75.75 0 101.06 1.06L8 9.06l2.72 2.72a.75.75 0 101.06-1.06L9.06 8l2.72-2.72a.75.75 0 00-1.06-1.06L8 6.94 5.28 4.22z" />
               </svg>
             </button>
@@ -382,9 +435,9 @@ export default function ChatInput({
                 type="button"
                 onClick={removeImage}
                 aria-label="Remove photo"
-                className="absolute -right-1.5 -top-1.5 flex h-[18px] w-[18px] items-center justify-center rounded-full bg-her-text/60 text-white shadow-sm transition-all duration-200 hover:bg-her-text/80 active:scale-[0.90] sm:h-5 sm:w-5"
+                className="absolute -right-2 -top-2 flex h-7 w-7 items-center justify-center rounded-full bg-her-text/75 text-white shadow-sm transition-all duration-200 hover:bg-her-text/90 active:scale-[0.90] sm:-right-1.5 sm:-top-1.5 sm:h-6 sm:w-6"
               >
-                <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="currentColor" className="h-2.5 w-2.5 sm:h-3 sm:w-3">
+                <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="currentColor" className="h-3.5 w-3.5 sm:h-3 sm:w-3">
                   <path d="M5.28 4.22a.75.75 0 00-1.06 1.06L6.94 8l-2.72 2.72a.75.75 0 101.06 1.06L8 9.06l2.72 2.72a.75.75 0 101.06-1.06L9.06 8l2.72-2.72a.75.75 0 00-1.06-1.06L8 6.94 5.28 4.22z" />
                 </svg>
               </button>
@@ -407,9 +460,9 @@ export default function ChatInput({
             onClick={openFilePicker}
             disabled={disabled || isTranscribingVoiceNote}
             aria-label="Attach photo"
-            className="mb-0.5 flex h-[40px] w-[40px] shrink-0 items-center justify-center rounded-full text-her-text-muted/50 transition-all duration-300 hover:bg-her-surface/60 hover:text-her-text-muted/80 active:scale-[0.92] disabled:opacity-30 disabled:cursor-not-allowed sm:h-[44px] sm:w-[44px]"
+            className="mb-0.5 flex h-[44px] w-[44px] shrink-0 items-center justify-center rounded-full text-her-text-muted/55 transition-all duration-300 hover:bg-her-surface/60 hover:text-her-text-muted/80 active:scale-[0.92] disabled:opacity-30 disabled:cursor-not-allowed"
           >
-            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" className="h-[17px] w-[17px] sm:h-[18px] sm:w-[18px]">
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" className="h-[18px] w-[18px]">
               <path d="M10.75 4.75a.75.75 0 00-1.5 0v4.5h-4.5a.75.75 0 000 1.5h4.5v4.5a.75.75 0 001.5 0v-4.5h4.5a.75.75 0 000-1.5h-4.5v-4.5z" />
             </svg>
           </button>
@@ -437,7 +490,7 @@ export default function ChatInput({
               </span>
             </div>
           ) : isRecording ? (
-            <div className="flex-1 flex items-center justify-between min-h-[44px] sm:min-h-[48px] rounded-[22px] sm:rounded-[24px] border border-rose-400/50 bg-rose-50/85 px-4 py-2 shadow-sm animate-fade-in">
+            <div className="flex-1 flex items-center justify-between min-h-[44px] sm:min-h-[48px] rounded-[22px] sm:rounded-[24px] border border-rose-400/50 bg-rose-50/85 pl-4 pr-1.5 py-1 shadow-sm animate-fade-in">
               {/* Red dot & duration */}
               <div className="flex items-center gap-2">
                 <span className="relative flex h-2.5 w-2.5 items-center justify-center">
@@ -466,7 +519,7 @@ export default function ChatInput({
               <button
                 type="button"
                 onClick={cancelRecordingVoiceNote}
-                className="flex h-7 w-7 items-center justify-center rounded-full text-rose-600 hover:bg-rose-100 transition-colors active:scale-95"
+                className="flex h-10 w-10 items-center justify-center rounded-full text-rose-600 hover:bg-rose-100 transition-colors active:scale-95"
                 title="Discard recording"
                 aria-label="Discard recording"
               >
@@ -489,7 +542,7 @@ export default function ChatInput({
                 placeholder={isGenerating ? "keep typing while satya replies…" : "talk to me…"}
                 disabled={disabled}
                 rows={1}
-                className="composer-textarea focus-warm min-h-[44px] w-full resize-none overflow-hidden rounded-[22px] border border-her-border/45 bg-her-composer px-4 py-3 text-[14px] leading-[1.6] text-her-text shadow-[0_1px_3px_rgba(180,140,110,0.05),inset_0_1px_2px_rgba(180,140,110,0.03)] transition-[border-color,box-shadow] duration-300 ease-out disabled:opacity-35 disabled:cursor-not-allowed sm:min-h-[48px] sm:rounded-[24px] sm:px-5 sm:py-[13px] sm:text-[14.5px] sm:leading-[1.65]"
+                className="composer-textarea focus-warm min-h-[44px] w-full resize-none overflow-hidden rounded-[22px] border border-her-border/45 bg-her-composer px-4 py-2.5 text-[16px] leading-[1.5] text-her-text shadow-[0_1px_3px_rgba(180,140,110,0.05),inset_0_1px_2px_rgba(180,140,110,0.03)] transition-[border-color,box-shadow] duration-300 ease-out disabled:opacity-35 disabled:cursor-not-allowed sm:min-h-[48px] sm:rounded-[24px] sm:px-5 sm:py-[13px] sm:text-[14.5px] sm:leading-[1.65]"
               />
             </div>
           )}
@@ -501,7 +554,7 @@ export default function ChatInput({
               onClick={onStop}
               aria-label="Stop generating"
               title="Stop generating"
-              className="mb-0.5 flex h-[40px] w-[40px] shrink-0 items-center justify-center rounded-full border border-her-accent/35 bg-her-accent/12 text-her-accent hover:bg-her-accent/20 active:scale-[0.93] transition-all sm:h-[44px] sm:w-[44px]"
+              className="mb-0.5 flex h-[44px] w-[44px] shrink-0 items-center justify-center rounded-full border border-her-accent/35 bg-her-accent/12 text-her-accent hover:bg-her-accent/20 active:scale-[0.93] transition-all"
             >
               <span className="h-3 w-3 rounded-[2.5px] bg-her-accent" />
             </button>
@@ -510,7 +563,7 @@ export default function ChatInput({
               type="button"
               onClick={sendRecordingVoiceNote}
               aria-label="Send voice note"
-              className="mb-0.5 flex h-[40px] w-[40px] shrink-0 items-center justify-center rounded-full bg-rose-600 text-white shadow-[0_2px_10px_rgba(225,29,72,0.25)] hover:bg-rose-700 active:scale-[0.93] transition-all sm:h-[44px] sm:w-[44px]"
+              className="mb-0.5 flex h-[44px] w-[44px] shrink-0 items-center justify-center rounded-full bg-rose-600 text-white shadow-[0_2px_10px_rgba(225,29,72,0.25)] hover:bg-rose-700 active:scale-[0.93] transition-all"
               title="Send voice note"
             >
               <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" className="h-4 w-4 translate-x-0.5">
@@ -522,13 +575,13 @@ export default function ChatInput({
               type="button"
               onClick={handleSend}
               aria-label="Send message"
-              className="mb-0.5 flex h-[40px] w-[40px] shrink-0 items-center justify-center rounded-full bg-her-accent text-white shadow-[0_2px_10px_rgba(201,110,90,0.18)] hover:bg-her-accent-hover hover:shadow-[0_3px_16px_rgba(201,110,90,0.24)] active:scale-[0.93] active:shadow-[0_1px_4px_rgba(201,110,90,0.12)] transition-all sm:h-[44px] sm:w-[44px]"
+              className="mb-0.5 flex h-[44px] w-[44px] shrink-0 items-center justify-center rounded-full bg-her-accent text-white shadow-[0_2px_10px_rgba(201,110,90,0.18)] hover:bg-her-accent-hover hover:shadow-[0_3px_16px_rgba(201,110,90,0.24)] active:scale-[0.93] active:shadow-[0_1px_4px_rgba(201,110,90,0.12)] transition-all"
             >
               <svg
                 xmlns="http://www.w3.org/2000/svg"
                 viewBox="0 0 20 20"
                 fill="currentColor"
-                className="h-[17px] w-[17px] -translate-x-[0.5px] translate-y-[0.5px] transition-all sm:h-[18px] sm:w-[18px]"
+                className="h-[18px] w-[18px] -translate-x-[0.5px] translate-y-[0.5px] transition-all"
               >
                 <path d="M3.105 2.289a.75.75 0 00-.826.95l1.414 4.925A1.5 1.5 0 005.135 9.25h6.115a.75.75 0 010 1.5H5.135a1.5 1.5 0 00-1.442 1.086l-1.414 4.926a.75.75 0 00.826.95 28.896 28.896 0 0015.293-7.154.75.75 0 000-1.115A28.897 28.897 0 003.105 2.289z" />
               </svg>
@@ -540,9 +593,9 @@ export default function ChatInput({
               disabled={disabled || isTranscribingVoiceNote}
               aria-label="Record voice note"
               title="Record voice note"
-              className="mb-0.5 flex h-[40px] w-[40px] shrink-0 items-center justify-center rounded-full bg-her-surface/65 text-her-accent/85 hover:bg-her-accent/15 hover:text-her-accent active:scale-[0.92] transition-all disabled:opacity-30 disabled:cursor-not-allowed sm:h-[44px] sm:w-[44px] border border-her-border/35 shadow-sm"
+              className="mb-0.5 flex h-[44px] w-[44px] shrink-0 items-center justify-center rounded-full bg-her-surface/65 text-her-accent/85 hover:bg-her-accent/15 hover:text-her-accent active:scale-[0.92] transition-all disabled:opacity-30 disabled:cursor-not-allowed border border-her-border/35 shadow-sm"
             >
-              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" className="h-4 w-4 sm:h-[18px] sm:w-[18px]">
+              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" className="h-[18px] w-[18px]">
                 <path d="M10 2a3 3 0 00-3 3v5a3 3 0 006 0V5a3 3 0 00-3-3z" />
                 <path d="M5.5 9.5a.75.75 0 00-1.5 0 6 6 0 005.25 5.95V17h-2a.75.75 0 000 1.5h5.5a.75.75 0 000-1.5h-2v-1.55A6 6 0 0016 9.5a.75.75 0 00-1.5 0 4.5 4.5 0 01-9 0z" />
               </svg>

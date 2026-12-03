@@ -227,7 +227,7 @@ export async function GET(req: NextRequest) {
             body: voiceNote ? `🎙️ ${messageText}` : messageText,
             data: {
               conversationId: event.conversation_id,
-              url: "/chat",
+              url: "/",
             },
           },
           { userId: event.user_id }
@@ -409,7 +409,7 @@ export async function GET(req: NextRequest) {
           {
             title: voiceNote ? "HER 🎙️" : "HER",
             body: voiceNote ? `🎙️ ${messageText}` : messageText,
-            data: { conversationId: event.conversation_id, url: "/chat" },
+            data: { conversationId: event.conversation_id, url: "/" },
           },
           { userId: event.user_id }
         ).catch((err) => warnHER("Push", event.id, "follow-up push failed", { err: err instanceof Error ? err.message : String(err) }));

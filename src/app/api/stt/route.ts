@@ -10,8 +10,42 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 /**
+ * Detects audio MIME type & file extension from header + magic bytes so
+ * Android (webm/ogg), Desktop (wav/webm), and iOS Safari (mp4/m4a/aac)
+ * all transcribe accurately via Groq Whisper.
+ */
+function detectAudioFormat(
+  audioBuffer: Buffer,
+  rawContentType: string
+): { mimeType: string; fileName: string; ext: string } {
+  const ct = rawContentType.toLowerCase();
+
+  // Magic-byte checks first (most reliable)
+  if (audioBuffer.length >= 4 && audioBuffer.subarray(0, 4).toString("ascii") === "RIFF") {
+    return { mimeType: "audio/wav", fileName: "audio.wav", ext: "wav" };
+  }
+  if (audioBuffer.length >= 8 && audioBuffer.subarray(4, 8).toString("ascii") === "ftyp") {
+    return { mimeType: "audio/mp4", fileName: "audio.m4a", ext: "m4a" };
+  }
+  if (audioBuffer.length >= 4 && audioBuffer.subarray(0, 4).toString("ascii") === "OggS") {
+    return { mimeType: "audio/ogg", fileName: "audio.ogg", ext: "ogg" };
+  }
+
+  // Fallback to Content-Type header
+  if (ct.includes("wav")) return { mimeType: "audio/wav", fileName: "audio.wav", ext: "wav" };
+  if (ct.includes("mp4") || ct.includes("m4a") || ct.includes("aac")) {
+    return { mimeType: "audio/mp4", fileName: "audio.m4a", ext: "m4a" };
+  }
+  if (ct.includes("ogg")) return { mimeType: "audio/ogg", fileName: "audio.ogg", ext: "ogg" };
+  if (ct.includes("mpeg") || ct.includes("mp3")) {
+    return { mimeType: "audio/mpeg", fileName: "audio.mp3", ext: "mp3" };
+  }
+  return { mimeType: "audio/webm", fileName: "audio.webm", ext: "webm" };
+}
+
+/**
  * POST /api/stt
- * Accepts WAV / WebM audio buffer and returns transcribed text.
+ * Accepts WAV / WebM / MP4 (iOS) / OGG audio buffer and returns transcribed text.
  * 
  * 1. Primary engine: Groq Whisper API (whisper-large-v3-turbo)
  *    - ~100-200ms latency, zero browser chimes, highly accurate conversational transcription
@@ -72,12 +106,12 @@ export async function POST(req: NextRequest) {
 
     const groqApiKey = process.env.GROQ_API_KEY?.trim();
 
+    const audioFormat = detectAudioFormat(audioBuffer, contentType);
+
     // ── Engine 1: Groq Whisper Cloud Engine (Ultra-fast, ~150ms) ──
     if (groqApiKey) {
       try {
-        const isWav = audioBuffer.subarray(0, 4).toString("ascii") === "RIFF";
-        const mimeType = isWav ? "audio/wav" : "audio/webm";
-        const fileName = isWav ? "audio.wav" : "audio.webm";
+        const { mimeType, fileName } = audioFormat;
 
         const groqFormData = new FormData();
         const audioBlob = new Blob([new Uint8Array(audioBuffer)], { type: mimeType });
@@ -149,8 +183,7 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    const isWav = audioBuffer.subarray(0, 4).toString("ascii") === "RIFF";
-    const ext = isWav ? "wav" : "webm";
+    const ext = audioFormat.ext;
     const tempDir = os.tmpdir();
     const tempFile = path.join(tempDir, `stt_${Date.now()}_${Math.random().toString(36).substring(2, 8)}.${ext}`);
 

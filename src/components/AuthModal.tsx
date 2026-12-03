@@ -121,6 +121,19 @@ export default function AuthModal({ open, onClose }: AuthModalProps) {
     [handleSendLink, loading]
   );
 
+  // Close on Escape key
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [open, onClose]);
+
   if (!open) return null;
 
   return (
@@ -141,7 +154,7 @@ export default function AuthModal({ open, onClose }: AuthModalProps) {
         {/* Close button */}
         <button
           onClick={onClose}
-          className="absolute right-4 top-4 flex h-8 w-8 items-center justify-center rounded-full text-her-text-muted/30 transition-colors hover:text-her-text-muted/60"
+          className="absolute right-2.5 top-2.5 flex h-11 w-11 items-center justify-center rounded-full text-her-text-muted/40 transition-colors hover:text-her-text-muted/70"
           aria-label="Close"
         >
           <svg
@@ -182,7 +195,7 @@ export default function AuthModal({ open, onClose }: AuthModalProps) {
               }}
               onKeyDown={handleEmailKey}
               disabled={loading}
-              className="focus-warm w-full rounded-xl border border-her-border/50 bg-her-surface-light/60 px-4 py-3 text-[13px] text-her-text placeholder:text-her-text-muted/30 transition-colors duration-300"
+              className="focus-warm min-h-[44px] w-full rounded-xl border border-her-border/50 bg-her-surface-light/60 px-4 py-3 text-[16px] text-her-text placeholder:text-her-text-muted/35 transition-colors duration-300 sm:text-[13px]"
               autoComplete="email"
               inputMode="email"
             />
@@ -190,7 +203,7 @@ export default function AuthModal({ open, onClose }: AuthModalProps) {
             <button
               onClick={handleSendLink}
               disabled={loading || !email.trim()}
-              className="w-full rounded-xl bg-her-accent/90 px-4 py-3 text-[12px] font-medium tracking-[0.08em] text-white transition-all duration-300 hover:bg-her-accent disabled:opacity-40 disabled:cursor-not-allowed active:scale-[0.98]"
+              className="min-h-[44px] w-full rounded-xl bg-her-accent/90 px-4 py-3 text-[12px] font-medium tracking-[0.08em] text-white transition-all duration-300 hover:bg-her-accent disabled:opacity-40 disabled:cursor-not-allowed active:scale-[0.98]"
             >
               {loading ? "sending…" : "send sign-in link"}
             </button>
@@ -230,7 +243,7 @@ export default function AuthModal({ open, onClose }: AuthModalProps) {
                   setStep("email");
                   setError(null);
                 }}
-                className="py-1 text-[11px] tracking-[0.08em] text-her-text-muted/35 transition-colors hover:text-her-text-muted/55"
+                className="min-h-[44px] px-2 text-[11px] tracking-[0.08em] text-her-text-muted/45 transition-colors hover:text-her-text-muted/70"
               >
                 different email
               </button>
@@ -238,7 +251,7 @@ export default function AuthModal({ open, onClose }: AuthModalProps) {
               <button
                 onClick={handleResend}
                 disabled={resending}
-                className="py-1 text-[11px] tracking-[0.08em] text-her-text-muted/35 transition-colors hover:text-her-text-muted/55 disabled:opacity-40"
+                className="min-h-[44px] px-2 text-[11px] tracking-[0.08em] text-her-text-muted/45 transition-colors hover:text-her-text-muted/70 disabled:opacity-40"
               >
                 {resending ? "sending…" : "resend link"}
               </button>

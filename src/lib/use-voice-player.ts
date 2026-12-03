@@ -59,7 +59,7 @@ export function useVoicePlayer(options: UseVoicePlayerOptions = {}) {
     chunkerRef.current = chunker;
 
     return () => {
-      player.stop();
+      player.dispose();
       playerRef.current = null;
       chunkerRef.current = null;
     };

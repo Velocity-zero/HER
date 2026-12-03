@@ -1,4 +1,4 @@
-import type { Metadata } from "next";
+import type { Metadata, Viewport } from "next";
 import { Inter, Newsreader } from "next/font/google";
 import RegisterSW from "@/components/RegisterSW";
 import AuthProvider from "@/components/AuthProvider";
@@ -14,6 +14,13 @@ const newsreader = Newsreader({
   style: ["normal", "italic"],
   variable: "--font-newsreader",
 });
+
+export const viewport: Viewport = {
+  width: "device-width",
+  initialScale: 1,
+  viewportFit: "cover",
+  themeColor: "#F7F2EA",
+};
 
 export const metadata: Metadata = {
   title: "Satyabhama — Your AI Companion",
@@ -35,8 +42,13 @@ export const metadata: Metadata = {
     title: "Satya",
     statusBarStyle: "default",
   },
+  formatDetection: {
+    telephone: false,
+  },
   other: {
-    "mobile-web-app-capable": "yes",
+    // Next.js 16's `appleWebApp.capable` emits `mobile-web-app-capable`; explicitly include
+    // `apple-mobile-web-app-capable` so iOS Safari/WebKit standalone PWA mode works reliably.
+    "apple-mobile-web-app-capable": "yes",
     "msapplication-TileColor": "#F7F2EA",
   },
 };
@@ -48,10 +60,6 @@ export default function RootLayout({
 }>) {
   return (
     <html lang="en">
-      <head>
-        <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content" />
-        <meta name="theme-color" content="#F7F2EA" />
-      </head>
       <body className={`${inter.variable} ${newsreader.variable} font-sans antialiased`} suppressHydrationWarning>
         <AuthProvider>
           <RegisterSW />

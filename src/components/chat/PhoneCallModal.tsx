@@ -14,6 +14,21 @@ import {
 import AudioAura, { type AuraState } from "./AudioAura";
 import type { MicPermissionState } from "@/lib/use-speech-recognition";
 import type { AudioFrequencyBands } from "@/lib/voice-player";
+import { triggerHaptic } from "@/lib/haptics";
+
+const DEFAULT_THEME_COLOR = "#F7F2EA";
+const CALL_THEME_COLOR = "#181311";
+const EAR_SHIELD_THEME_COLOR = "#000000";
+
+function computeResponsiveAuraSize(): number {
+  if (typeof window === "undefined") return 296;
+  const h = window.innerHeight;
+  const w = window.innerWidth;
+  const minDim = Math.min(w, h);
+  if (h < 700 || minDim < 360) return 216;
+  if (h < 780) return 252;
+  return 296;
+}
 
 export interface PhoneCallModalProps {
   isOpen: boolean;
@@ -91,6 +106,40 @@ export default function PhoneCallModal({
   const [showCaptions, setShowCaptions] = useState(true);
   const [hasSeenInterruptHint, setHasSeenInterruptHint] = useState(false);
   const [earShieldHintVisible, setEarShieldHintVisible] = useState(false);
+  const [auraSize, setAuraSize] = useState<number>(computeResponsiveAuraSize);
+
+  // Adapt orb diameter smoothly on compact mobile viewports (e.g. iPhone SE 375×667)
+  // so End Call always sits comfortably inside the viewport with zero clipping.
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onResize = () => setAuraSize(computeResponsiveAuraSize());
+    window.addEventListener("resize", onResize);
+    window.addEventListener("orientationchange", onResize);
+    return () => {
+      window.removeEventListener("resize", onResize);
+      window.removeEventListener("orientationchange", onResize);
+    };
+  }, []);
+
+  // Dynamically match Android/iOS status bar theme-color to the nocturnal call canvas
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    const targetColor =
+      isOpen && !isMinimized
+        ? isEarShieldActive
+          ? EAR_SHIELD_THEME_COLOR
+          : CALL_THEME_COLOR
+        : DEFAULT_THEME_COLOR;
+
+    const meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
+    if (meta) {
+      meta.content = targetColor;
+    }
+    return () => {
+      const m = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
+      if (m) m.content = DEFAULT_THEME_COLOR;
+    };
+  }, [isOpen, isMinimized, isEarShieldActive]);
 
   const dialogRef = useRef<HTMLDivElement>(null);
   const muteRingRef = useRef<HTMLSpanElement>(null);
@@ -136,9 +185,20 @@ export default function PhoneCallModal({
 
   // Reset interrupt hint cleanly when ending a call, and auto-dismiss after first speaking turn
   const handleEndCallClick = useCallback(() => {
+    triggerHaptic("medium");
     setHasSeenInterruptHint(false);
     onEndCall();
   }, [onEndCall]);
+
+  const handleMuteClick = useCallback(() => {
+    triggerHaptic("light");
+    onToggleMute();
+  }, [onToggleMute]);
+
+  const handleEarShieldClick = useCallback(() => {
+    triggerHaptic("light");
+    onToggleEarShield();
+  }, [onToggleEarShield]);
 
   useEffect(() => {
     if (isOpen && isPlayingVoice && !hasSeenInterruptHint) {
@@ -248,6 +308,14 @@ export default function PhoneCallModal({
     }
   }, [isOpen, isMinimized]);
 
+  // Restore focus when modal unmounts cleanly (e.g. conditional unmount on hangup)
+  useEffect(() => {
+    return () => {
+      previousFocusRef.current?.focus?.();
+      previousFocusRef.current = null;
+    };
+  }, []);
+
   // Single-fire tap handler on the AudioAura button
   const handleOrbTap = useCallback(
     (e?: React.MouseEvent) => {
@@ -350,13 +418,13 @@ export default function PhoneCallModal({
       <div
         role="region"
         aria-label="Active call with Satya"
-        className="animate-fade-in fixed left-1/2 top-[62px] z-40 w-[calc(100%-24px)] max-w-[440px] -translate-x-1/2 sm:top-[68px]"
+        className="animate-fade-in fixed left-1/2 top-[calc(env(safe-area-inset-top)+62px)] z-40 w-[calc(100%-24px)] max-w-[440px] -translate-x-1/2 sm:top-[calc(env(safe-area-inset-top)+68px)]"
       >
-        <div className="flex items-center justify-between gap-2 rounded-full border border-her-call-border bg-her-call-bg/95 py-1.5 pl-4 pr-2 text-her-call-ink shadow-[0_12px_32px_rgba(24,19,17,0.34)] backdrop-blur-md">
+        <div className="flex items-center justify-between gap-2 rounded-full border border-her-call-border bg-her-call-bg/95 py-1.5 pl-4 pr-1.5 text-her-call-ink shadow-[0_12px_32px_rgba(24,19,17,0.34)] backdrop-blur-md">
           <button
             type="button"
             onClick={onExpand}
-            className="flex min-h-[40px] min-w-0 flex-1 items-center gap-2.5 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-her-accent/50 rounded-full"
+            className="flex min-h-[44px] min-w-0 flex-1 items-center gap-2.5 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-her-accent/50 rounded-full"
             aria-label="Return to phone call with Satya"
           >
             <span
@@ -382,10 +450,10 @@ export default function PhoneCallModal({
           <div className="flex items-center gap-1.5">
             <button
               type="button"
-              onClick={onToggleMute}
+              onClick={handleMuteClick}
               aria-pressed={isMuted}
               aria-label={isMuted ? "Unmute microphone" : "Mute microphone"}
-              className={`flex h-9 w-9 items-center justify-center rounded-full border transition-all active:scale-95 ${
+              className={`flex h-11 w-11 items-center justify-center rounded-full border transition-all active:scale-95 ${
                 isMuted
                   ? "border-her-call-danger/50 bg-her-call-danger/20 text-[#F29B91]"
                   : "border-her-call-border bg-her-call-surface text-her-call-ink/85 hover:bg-her-call-surface-hover"
@@ -397,7 +465,7 @@ export default function PhoneCallModal({
               type="button"
               onClick={handleEndCallClick}
               aria-label="End call"
-              className="flex h-9 w-9 items-center justify-center rounded-full bg-her-call-danger text-her-call-ink transition-all hover:bg-her-call-danger-hover active:scale-95"
+              className="flex h-11 w-11 items-center justify-center rounded-full bg-her-call-danger text-her-call-ink transition-all hover:bg-her-call-danger-hover active:scale-95"
             >
               <PhoneOff className="h-4 w-4" strokeWidth={1.75} />
             </button>
@@ -498,7 +566,7 @@ export default function PhoneCallModal({
         {/* Right: Minimal Ear-Shield Blackout Toggle (OLED #000000 cheek guard, keeps dock clutter-free) */}
         <button
           type="button"
-          onClick={onToggleEarShield}
+          onClick={handleEarShieldClick}
           aria-pressed={isEarShieldActive}
           title="Ear shield — dim screen for cheek guard (E)"
           aria-label="Enable ear shield blackout mode"
@@ -541,7 +609,7 @@ export default function PhoneCallModal({
             <button
               type="button"
               onClick={() => onRequestMicPermission()}
-              className="mt-3 inline-flex min-h-[38px] items-center gap-1.5 rounded-full border border-her-call-border bg-her-call-surface px-4 py-1.5 text-[12px] text-her-call-ink transition-all hover:bg-her-call-surface-hover"
+              className="mt-3 inline-flex min-h-[44px] items-center gap-1.5 rounded-full border border-her-call-border bg-her-call-surface px-5 py-2 text-[12px] text-her-call-ink transition-all hover:bg-her-call-surface-hover"
             >
               <Mic className="h-3.5 w-3.5" strokeWidth={1.75} />
               try again
@@ -577,7 +645,7 @@ export default function PhoneCallModal({
             state={auraState}
             getAudioBands={getVoiceBands}
             getMicBands={getMicBands}
-            size={296}
+            size={auraSize}
             paused={isEarShieldActive}
           />
           {isPlayingVoice && !hasSeenInterruptHint && (
@@ -590,7 +658,7 @@ export default function PhoneCallModal({
         {/* Live Captions / Quiet State Area */}
         <div
           aria-live="polite"
-          className="mt-4 flex min-h-[96px] w-full max-w-md flex-col items-center justify-center px-4 text-center"
+          className="mt-2 flex min-h-[76px] w-full max-w-md flex-col items-center justify-center px-4 text-center sm:mt-4 sm:min-h-[96px]"
         >
           {showCaptions ? (
             isPlayingVoice && currentVoiceSentence ? (
@@ -626,7 +694,7 @@ export default function PhoneCallModal({
                 <button
                   type="button"
                   onClick={submitTranscript}
-                  className="rounded-full border border-her-accent/45 bg-her-accent/20 px-4 py-1 text-[11.5px] font-normal tracking-[0.05em] text-her-call-ink transition-all hover:bg-her-accent/35 active:scale-95"
+                  className="min-h-[44px] rounded-full border border-her-accent/45 bg-her-accent/20 px-5 py-2 text-[12px] font-normal tracking-[0.05em] text-her-call-ink transition-all hover:bg-her-accent/35 active:scale-95"
                 >
                   send now
                 </button>
@@ -663,7 +731,7 @@ export default function PhoneCallModal({
           {/* Mute / Unmute */}
           <button
             type="button"
-            onClick={onToggleMute}
+            onClick={handleMuteClick}
             aria-pressed={isMuted}
             title={isMuted ? "Unmute microphone (M)" : "Mute microphone (M)"}
             className="group flex flex-col items-center gap-2 focus-visible:outline-none"
@@ -730,7 +798,7 @@ export default function PhoneCallModal({
         </div>
 
         {/* Safely Separated Destructive End Call Action */}
-        <div className="mt-7 flex flex-col items-center">
+        <div className="mt-5 flex flex-col items-center sm:mt-7">
           <button
             type="button"
             onClick={handleEndCallClick}
