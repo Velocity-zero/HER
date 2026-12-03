@@ -9,6 +9,47 @@ import { auditContext, reportToLog } from "@/lib/context-budget";
 import { auditContextPayloads } from "@/lib/recursive-context-detector";
 import { classifyFailure } from "@/lib/failure-classify";
 import { applyLoadShedding } from "@/lib/load-shedding";
+import { getUserMemories, formatMemoryForPrompt } from "@/lib/memory";
+import { withTimeout } from "@/lib/with-timeout";
+import { isCallLatencyDebugEnabled, logServerCallLatency } from "@/lib/call-latency-profiler";
+import type { RouteExecutionMeta } from "@/lib/providers/types";
+
+// Bounded in-memory per-user memory fallback cache (60s TTL, LRU max 200)
+// Guarantees authenticated requests never hit the LLM without cross-chat memories
+// even if the client's initial /api/memory fetch hasn't settled yet.
+interface ServerMemoryCacheEntry {
+  memoryContext: string | null;
+  expiresAtMs: number;
+}
+const SERVER_MEMORY_CACHE_TTL_MS = 60_000;
+const SERVER_MEMORY_CACHE_MAX = 200;
+const serverMemoryCache = new Map<string, ServerMemoryCacheEntry>();
+
+function getCachedServerMemory(userId: string): { hit: boolean; value: string | null } {
+  const entry = serverMemoryCache.get(userId);
+  if (!entry) return { hit: false, value: null };
+  if (Date.now() >= entry.expiresAtMs) {
+    serverMemoryCache.delete(userId);
+    return { hit: false, value: null };
+  }
+  return { hit: true, value: entry.memoryContext };
+}
+
+function setCachedServerMemory(userId: string, memoryContext: string | null): void {
+  if (serverMemoryCache.size >= SERVER_MEMORY_CACHE_MAX) {
+    const oldest = serverMemoryCache.keys().next().value;
+    if (oldest) serverMemoryCache.delete(oldest);
+  }
+  serverMemoryCache.set(userId, {
+    memoryContext,
+    expiresAtMs: Date.now() + SERVER_MEMORY_CACHE_TTL_MS,
+  });
+}
+
+/** Test-only helper to clear the server-side memory fallback cache. */
+export function _clearServerMemoryCache(): void {
+  serverMemoryCache.clear();
+}
 
 /**
  * POST /api/chat
@@ -44,6 +85,7 @@ function classifyError(errorMessage: string): { userError: string; status: numbe
 export async function POST(req: NextRequest) {
   // Step 18.2: every request gets a short trace id and stage timeline so
   // we can attribute slow / failing requests to a specific subsystem.
+  const requestStartPerf = performance.now();
   const trace = createTrace();
   const wantsStream = req.nextUrl.searchParams.get("stream") === "true";
 
@@ -56,7 +98,11 @@ export async function POST(req: NextRequest) {
       trace.stage("auth_blocked");
       return auth.error;
     }
-    trace.stage("auth_ok", { userId: auth.userId === "guest" ? "guest" : "user" });
+    trace.stage("auth_ok", {
+      userId: auth.userId === "guest" ? "guest" : "user",
+      method: auth.authMethod,
+      authMs: auth.authMs,
+    });
 
     // ── Body size check ──
     const sizeError = checkBodySize(req);
@@ -99,13 +145,52 @@ export async function POST(req: NextRequest) {
       }
     }
 
+    // ── Server-side memory safety net ──
+    // When the client sends memoryContext, warm our 60s cache (0ms overhead).
+    // When an authenticated client hasn't finished hydrating memoryContext yet,
+    // fetch from cache or Supabase with a tight 300ms ceiling so Turn 1 never
+    // goes out memory-blind.
+    let resolvedMemoryContext = body.memoryContext?.trim() ? body.memoryContext : undefined;
+    let memorySource: "client" | "server_cache" | "server_db" | "none" = resolvedMemoryContext
+      ? "client"
+      : "none";
+
+    if (auth.userId !== "guest") {
+      if (resolvedMemoryContext) {
+        setCachedServerMemory(auth.userId, resolvedMemoryContext);
+      } else {
+        const cachedMem = getCachedServerMemory(auth.userId);
+        if (cachedMem.hit) {
+          resolvedMemoryContext = cachedMem.value ?? undefined;
+          memorySource = resolvedMemoryContext ? "server_cache" : "none";
+        } else {
+          const lastUserText =
+            [...body.messages].reverse().find((m) => m.role === "user")?.content ?? "";
+          const dbMemories = await withTimeout(getUserMemories(auth.userId), {
+            label: "chat.server-memory-fallback",
+            ms: 300,
+            fallback: [],
+          });
+          const formatted =
+            dbMemories.length > 0
+              ? formatMemoryForPrompt(dbMemories, lastUserText ? { topic: lastUserText.slice(0, 200) } : undefined)
+              : null;
+          setCachedServerMemory(auth.userId, formatted);
+          if (formatted) {
+            resolvedMemoryContext = formatted;
+            memorySource = "server_db";
+          }
+        }
+      }
+    }
+
     // ── Step 18.2: Recursion audit on incoming context payloads ──
     // We scan whatever the client sent us BEFORE we feed it into the
     // prompt. Any hits mean a previous prompt assembly leaked into a
     // stored field — log loudly so we can find the source. We do not
     // strip; that's a Phase B decision once we know which surface leaks.
     const recursionFindings = auditContextPayloads({
-      memoryContext: body.memoryContext,
+      memoryContext: resolvedMemoryContext,
       continuityContext: body.continuityContext,
       responseModeInstruction: body.responseModeInstruction,
       antiRepetitionInstruction: body.antiRepetitionInstruction,
@@ -123,7 +208,7 @@ export async function POST(req: NextRequest) {
       mode: body.mode || "default",
       continuityContext: body.continuityContext,
       rapportLevel: body.rapportLevel,
-      memoryContext: body.memoryContext,
+      memoryContext: resolvedMemoryContext,
       responseModeInstruction: body.responseModeInstruction,
       antiRepetitionInstruction: body.antiRepetitionInstruction,
       userTimezone: body.userTimezone,
@@ -140,7 +225,7 @@ export async function POST(req: NextRequest) {
     const audit = auditContext({
       systemPrompt: systemPromptText,
       historyText,
-      memoryContext: body.memoryContext,
+      memoryContext: resolvedMemoryContext,
       continuityContext: body.continuityContext,
       // Interaction signals + self-state brief are already embedded inside
       // continuityContext on the way in — we don't double-count.
@@ -160,7 +245,7 @@ export async function POST(req: NextRequest) {
       const shed = applyLoadShedding({
         systemPrompt: systemPromptText,
         historyText,
-        memoryContext: body.memoryContext,
+        memoryContext: resolvedMemoryContext,
         continuityContext: body.continuityContext,
       });
       console.warn("[HER LoadShedding]", {
@@ -212,14 +297,21 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    let routeMeta: RouteExecutionMeta | undefined;
     // Keep voice call replies ultra-fast and crisp (prefer Groq low-TTFT + 220 token cap)
-    const providerOptions = body.callMode
-      ? { max_tokens: 220, preferFastProvider: true }
-      : undefined;
+    const providerOptions = {
+      ...(body.callMode ? { max_tokens: 220, preferFastProvider: true } : {}),
+      onRouteMeta: (meta: RouteExecutionMeta) => {
+        routeMeta = meta;
+      },
+    };
+
+    const chatAuthAndContextMs = Math.max(0, Math.round(performance.now() - requestStartPerf));
 
     // ── Streaming path ──
     if (wantsStream) {
       trace.stage("llm_stream_start");
+      const llmStartPerf = performance.now();
       // Pull the first chunk BEFORE returning HTTP 200 so upstream failures
       // (rate limit, auth, 5xx, timeout, empty stream) surface as proper HTTP
       // error responses instead of being persisted as normal HER replies.
@@ -228,7 +320,21 @@ export async function POST(req: NextRequest) {
       if (firstResult.done || !firstResult.value) {
         throw new Error("Stream completed with zero chunks");
       }
+      const llmTtftMs = Math.max(0, Math.round(performance.now() - llmStartPerf));
       const firstChunk = firstResult.value;
+
+      logServerCallLatency("Chat", {
+        callMode: Boolean(body.callMode),
+        chat_auth_and_context_ms: chatAuthAndContextMs,
+        authMethod: auth.authMethod ?? "guest",
+        authMs: auth.authMs ?? 0,
+        memorySource,
+        historyMsgs: body.messages.length,
+        llm_ttft_ms: llmTtftMs,
+        provider: routeMeta?.provider ?? "unknown",
+        model: routeMeta?.model ?? "unknown",
+        fallbackUsed: routeMeta?.fallbackUsed ?? false,
+      });
 
       const stream = new ReadableStream({
         async start(controller) {
@@ -268,12 +374,23 @@ export async function POST(req: NextRequest) {
         },
       });
 
+      const responseHeaders: Record<string, string> = {
+        "Content-Type": "text/plain; charset=utf-8",
+        "Cache-Control": "no-cache",
+        "Transfer-Encoding": "chunked",
+      };
+      if (isCallLatencyDebugEnabled()) {
+        responseHeaders["X-HER-Auth-Context-Ms"] = String(chatAuthAndContextMs);
+        responseHeaders["X-HER-Auth-Method"] = auth.authMethod ?? "guest";
+        responseHeaders["X-HER-Memory-Source"] = memorySource;
+        responseHeaders["X-HER-LLM-TTFT-Ms"] = String(llmTtftMs);
+        if (routeMeta?.provider) responseHeaders["X-HER-LLM-Provider"] = routeMeta.provider;
+        if (routeMeta?.model) responseHeaders["X-HER-LLM-Model"] = routeMeta.model;
+        responseHeaders["X-HER-LLM-Fallback"] = routeMeta?.fallbackUsed ? "1" : "0";
+      }
+
       return new Response(stream, {
-        headers: {
-          "Content-Type": "text/plain; charset=utf-8",
-          "Cache-Control": "no-cache",
-          "Transfer-Encoding": "chunked",
-        },
+        headers: responseHeaders,
       });
     }
 

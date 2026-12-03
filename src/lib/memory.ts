@@ -271,10 +271,12 @@ export function parseMemoryExtractionLine(line: string): {
 export async function extractMemories(
   messages: { role: string; content: string }[]
 ): Promise<{ fact: string; category: MemoryCategory }[]> {
-  // Only process conversations with enough substance
+  // Allow 1-2 turn conversations with meaningful content (aligned with client turn-2 trigger
+  // and conversation-switch extraction threshold in chat-background-tasks.ts).
   const userMessages = messages.filter((m) => m.role === "user");
-  if (userMessages.length < 3) {
-    debug("[HER Memory] Conversation too short for extraction (<3 user messages)");
+  const totalUserChars = userMessages.reduce((acc, m) => acc + (m.content?.trim().length ?? 0), 0);
+  if (userMessages.length < 1 || totalUserChars < 15) {
+    debug("[HER Memory] Conversation too short for extraction (<1 user message or <15 chars)");
     return [];
   }
 

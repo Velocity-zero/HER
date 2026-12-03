@@ -4,6 +4,7 @@ import path from "node:path";
 import fs from "node:fs/promises";
 import os from "node:os";
 import { validateApiRequest, checkBodySize } from "@/lib/api-auth";
+import { logServerCallLatency } from "@/lib/call-latency-profiler";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -18,6 +19,7 @@ export const dynamic = "force-dynamic";
  *    - File-isolated, zero anonymous pipe deadlocks, hard 5s timeout
  */
 export async function POST(req: NextRequest) {
+  const reqStart = performance.now();
   try {
     const auth = await validateApiRequest(req);
     if (auth.error) return auth.error;
@@ -121,6 +123,13 @@ export async function POST(req: NextRequest) {
             text = (data.text || "").trim();
           }
 
+          logServerCallLatency("STT", {
+            provider: "groq",
+            stt_ms: Math.round(performance.now() - reqStart),
+            authMethod: auth.authMethod ?? "guest",
+            audioBytes: audioBuffer.length,
+            chars: text.length,
+          });
           return NextResponse.json({ transcript: text, provider: "groq" });
         } else {
           const errText = await groqRes.text().catch(() => "");

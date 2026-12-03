@@ -3,8 +3,14 @@
 import { useEffect, useRef, useState, useCallback } from "react";
 import type { MicVAD } from "@ricky0123/vad-web";
 import type { AudioFrequencyBands } from "./voice-player";
+import {
+  isCallLatencyDebugEnabled,
+  startCallLatencyTurn,
+  recordCallStt,
+} from "./call-latency-profiler";
 
 export type MicPermissionState = "prompt" | "granted" | "denied" | "unsupported";
+export type ActiveVadEngine = "silero-v5" | "audio-worklet" | "unknown";
 
 export interface VoiceEmotion {
   tone: "hesitant" | "excited" | "quiet" | "stressed" | "sad" | "warm" | "casual";
@@ -149,6 +155,8 @@ export function useSpeechRecognition({
   const isTranscribingRef = useRef(false);
   const noiseFloorRef = useRef(0.008);
   const sttAbortRef = useRef<AbortController | null>(null);
+  const vadEngineRef = useRef<ActiveVadEngine>("unknown");
+  const lastSpeechActivityPerfRef = useRef<number | null>(null);
 
   useEffect(() => {
     isPlaybackActiveRef.current = isPlaybackActive;
@@ -189,6 +197,18 @@ export function useSpeechRecognition({
   const transcribe16kAudio = useCallback(async (samples16k: Float32Array) => {
     if (samples16k.length < 16000 * 0.22 || isTranscribingRef.current) return;
 
+    const uploadStartPerf = performance.now();
+    const vadEndpointMs =
+      lastSpeechActivityPerfRef.current !== null
+        ? Math.max(0, Math.round(uploadStartPerf - lastSpeechActivityPerfRef.current))
+        : undefined;
+    startCallLatencyTurn({
+      vadEngine: vadEngineRef.current,
+      vadEndpointMs,
+      speechStoppedPerfMs: lastSpeechActivityPerfRef.current ?? uploadStartPerf,
+    });
+    lastSpeechActivityPerfRef.current = null;
+
     const wavBlob = encodeWAV(samples16k, 16000);
     isTranscribingRef.current = true;
     setIsTranscribing(true);
@@ -202,6 +222,7 @@ export function useSpeechRecognition({
       const langHint = getSttLanguageHint();
       if (langHint) headers["x-stt-language"] = langHint;
 
+      const sttFetchStart = performance.now();
       const res = await fetch("/api/stt", {
         method: "POST",
         headers,
@@ -212,6 +233,7 @@ export function useSpeechRecognition({
       if (res.ok) {
         if (!streamRef.current) return;
         const data = await res.json();
+        recordCallStt(performance.now() - sttFetchStart, data.provider);
         const text = (data.transcript || "").trim();
         if (text) {
           setErrorMessage(null);
@@ -365,12 +387,14 @@ export function useSpeechRecognition({
       let sileroReady = false;
       if (typeof WebAssembly !== "undefined" && "audioWorklet" in audioCtx) {
         try {
+          const sileroInitStart = performance.now();
           const { MicVAD } = await import("@ricky0123/vad-web");
           if (sessionGenRef.current !== gen) {
             return;
           }
 
-          const vad = await MicVAD.new({
+          let initTimedOut = false;
+          const vadPromise = MicVAD.new({
             model: "v5",
             baseAssetPath: "/vad/",
             onnxWASMBasePath: "/vad/",
@@ -399,6 +423,10 @@ export function useSpeechRecognition({
               const rms = Math.sqrt(sum / frame.length);
               currentVolumeRef.current = Math.min(1, rms * 14);
 
+              if (probs.isSpeech >= 0.35 && (isSpeakingRef.current || !isPlaybackActiveRef.current)) {
+                lastSpeechActivityPerfRef.current = performance.now();
+              }
+
               // Maintain 16kHz rolling pre-roll (~12 frames * 32ms ≈ 384ms) for manual Send ↵ & barge-in
               const copy = new Float32Array(frame);
               preRollSlicesRef.current.push(copy);
@@ -419,6 +447,7 @@ export function useSpeechRecognition({
                     bargeInTriggeredRef.current = true;
                     isSpeakingRef.current = true;
                     speechStartTimestampRef.current = Date.now();
+                    lastSpeechActivityPerfRef.current = performance.now();
                     utteranceSlicesRef.current = [...preRollSlicesRef.current];
                     setIsUserSpeaking(true);
                     setTranscript("");
@@ -435,21 +464,29 @@ export function useSpeechRecognition({
               if (isPlaybackActiveRef.current && !bargeInTriggeredRef.current) return;
               isSpeakingRef.current = true;
               speechStartTimestampRef.current = Date.now();
+              lastSpeechActivityPerfRef.current = performance.now();
               utteranceSlicesRef.current = [...preRollSlicesRef.current];
               setIsUserSpeaking(true);
               setTranscript("");
               setErrorMessage(null);
+            },
+            onSpeechRealStart: () => {
+              // Confirmed real speech (>= minSpeechMs=180ms): safe to interrupt any in-flight
+              // LLM/TTS turn without single-frame clicks or coughs aborting Satya's reply.
+              if (isPlaybackActiveRef.current && !bargeInTriggeredRef.current) return;
               onSpeechStartRef.current?.();
             },
             onVADMisfire: () => {
               isSpeakingRef.current = false;
               utteranceSlicesRef.current = [];
+              lastSpeechActivityPerfRef.current = null;
               setIsUserSpeaking(false);
             },
             onSpeechEnd: (audio16k: Float32Array) => {
               if (isPlaybackActiveRef.current && !bargeInTriggeredRef.current) {
                 isSpeakingRef.current = false;
                 utteranceSlicesRef.current = [];
+                lastSpeechActivityPerfRef.current = null;
                 setIsUserSpeaking(false);
                 return;
               }
@@ -460,6 +497,22 @@ export function useSpeechRecognition({
               transcribe16kAudio(audio16k);
             },
           });
+
+          const vad = await Promise.race([
+            vadPromise,
+            new Promise<null>((resolve) =>
+              setTimeout(() => {
+                initTimedOut = true;
+                resolve(null);
+              }, 6000)
+            ),
+          ]);
+
+          if (!vad || initTimedOut) {
+            // If MicVAD eventually resolves after timeout, destroy it cleanly so it never leaks
+            vadPromise.then((lateVad) => lateVad.destroy().catch(() => {})).catch(() => {});
+            throw new Error("Silero VAD init timed out (>6s)");
+          }
 
           if (sessionGenRef.current !== gen) {
             await vad.destroy().catch(() => {});
@@ -473,7 +526,13 @@ export function useSpeechRecognition({
             await vad.destroy().catch(() => {});
             return;
           }
+          vadEngineRef.current = "silero-v5";
           sileroReady = true;
+          if (isCallLatencyDebugEnabled()) {
+            console.log(
+              `[HER CallLatency][VAD] Silero VAD v5 active (init=${Math.round(performance.now() - sileroInitStart)}ms)`
+            );
+          }
         } catch (vadErr) {
           console.warn("[SpeechRecognition] Silero VAD unavailable, using AudioWorklet fallback:", vadErr);
         }
@@ -489,6 +548,10 @@ export function useSpeechRecognition({
             processorOptions: { frameMs: 20 },
           });
           workletNodeRef.current = worklet;
+          vadEngineRef.current = "audio-worklet";
+          if (isCallLatencyDebugEnabled()) {
+            console.log("[HER CallLatency][VAD] AudioWorklet fallback active (/vad/mic-worklet.js)");
+          }
           analyser.connect(worklet);
 
           // Silent sink keeps AudioWorklet active across Chrome/Safari without feedback
@@ -516,6 +579,7 @@ export function useSpeechRecognition({
                   bargeInStreakRef.current = 0;
                   isSpeakingRef.current = true;
                   speechStartTimestampRef.current = Date.now();
+                  lastSpeechActivityPerfRef.current = performance.now();
                   utteranceSlicesRef.current = [...preRoll];
                   silenceStartRef.current = null;
                   setIsUserSpeaking(true);
@@ -538,6 +602,7 @@ export function useSpeechRecognition({
 
             if ((!isSpeakingRef.current && rms >= startThreshold) || (isSpeakingRef.current && rms >= holdThreshold)) {
               silenceStartRef.current = null;
+              lastSpeechActivityPerfRef.current = performance.now();
               if (!isSpeakingRef.current) {
                 isSpeakingRef.current = true;
                 speechStartTimestampRef.current = Date.now();
@@ -688,6 +753,19 @@ export function useSpeechRecognition({
     setErrorMessage(null);
   }, []);
 
+  /**
+   * Resumes the mic AudioContext if mobile OS/Safari suspended or interrupted it
+   * (e.g. returning to the tab mid-call or recovering from a brief audio interruption).
+   */
+  const resumeAudioContext = useCallback(() => {
+    const ctx = audioCtxRef.current;
+    if (!ctx || ctx.state === "closed") return;
+    const state = ctx.state as string;
+    if (state === "suspended" || state === "interrupted") {
+      ctx.resume().catch(() => {});
+    }
+  }, []);
+
   useEffect(() => {
     return () => {
       stopListening();
@@ -706,6 +784,7 @@ export function useSpeechRecognition({
     stopListening,
     submitTranscript,
     clearTranscript,
+    resumeAudioContext,
     getMicVolume,
     getMicFrequencyBands,
   };

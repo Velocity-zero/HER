@@ -40,7 +40,7 @@ export async function persistAssistantMessage(
     finalAudioUrl = await uploadAudioDataUrlToStorage(userId, audioUrl);
   }
 
-  saveMessageToSupabase({
+  await saveMessageToSupabase({
     conversationId: convoId,
     userId,
     role: "assistant",
@@ -50,8 +50,8 @@ export async function persistAssistantMessage(
     audioDuration,
     isVoiceNote,
     clientMessageId,
-  }).catch(() => {});
-  touchConversation(convoId).catch(() => {});
+  }).catch(() => null);
+  await touchConversation(convoId).catch(() => {});
   refreshConversations().catch(() => {});
 }
 
@@ -207,7 +207,8 @@ export async function maybeAutoGenerateImage(
 export function extractAndRefreshMemories(
   msgs: Message[],
   accessToken: string | null,
-  onMemoryContext: (ctx: string) => void
+  onMemoryContext: (ctx: string) => void,
+  explicitUserId?: string | null
 ): void {
   const userMsgs = msgs.filter((m) => m.role === "user");
   const totalUserChars = userMsgs.reduce((acc, m) => acc + m.content.trim().length, 0);
@@ -215,10 +216,14 @@ export function extractAndRefreshMemories(
 
   const recentCtxForMemory = msgs.slice(-4).map((m) => m.content).join(" ").slice(0, 300);
 
-  getEffectiveUserId()
+  const userIdPromise = explicitUserId
+    ? Promise.resolve(explicitUserId)
+    : getEffectiveUserId();
+
+  userIdPromise
     .then((userId) => {
       const payload = msgs
-        .filter((m) => m.id !== "greeting")
+        .filter((m) => m.id !== "greeting" && !m.is_deleted && m.content.trim().length > 0)
         .map((m) => ({ role: m.role, content: m.content }));
 
       authFetch(

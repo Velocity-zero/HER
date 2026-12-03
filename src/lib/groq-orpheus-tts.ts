@@ -226,6 +226,35 @@ export function concatWavBuffers(buffers: Uint8Array[]): Uint8Array | null {
   return out;
 }
 
+function recordOrpheusFailure(status: number | null, errText: string): void {
+  if (errText.includes("model_terms_required")) {
+    // Org-level terms gate rarely flips mid-call; back off 15 minutes to avoid wasting
+    // 100–300ms per minute probing a blocked endpoint.
+    orpheusCooldownUntil = Date.now() + 15 * 60_000;
+    console.warn(
+      "[TTS Groq Orpheus] Model terms not yet accepted (accept at console.groq.com/playground?model=canopylabs%2Forpheus-v1-english) — backing off 15m, using Edge Neural v2"
+    );
+  } else if (status === 429) {
+    orpheusCooldownUntil = Date.now() + 30_000;
+    console.warn("[TTS Groq Orpheus] Rate limited (429) — backing off 30s, falling back to Edge Neural v2");
+  } else if (status === 401 || status === 403 || status === 404) {
+    orpheusCooldownUntil = Date.now() + 5 * 60_000;
+    console.warn(`[TTS Groq Orpheus] HTTP ${status} — backing off 5m:`, errText.slice(0, 180));
+  } else {
+    // Timeout / 5xx / transient error -> back off 45s so subsequent sentences in the same
+    // call don't each burn the full timeout before falling back to Edge TTS.
+    orpheusCooldownUntil = Date.now() + 45_000;
+    console.warn(
+      `[TTS Groq Orpheus] ${status ? `HTTP ${status}` : "Upstream timeout/error"} — backing off 45s:`,
+      errText.slice(0, 180)
+    );
+  }
+}
+
+function isOrpheusDisabledByEnv(): boolean {
+  return process.env.GROQ_TTS_ENABLED?.trim().toLowerCase() === "false";
+}
+
 /**
  * Streams a single <= 178-char Groq Orpheus WAV response directly without buffering the whole
  * body on the server first. Returns null for multi-chunk text, cooldown, or upstream errors.
@@ -233,8 +262,9 @@ export function concatWavBuffers(buffers: Uint8Array[]): Uint8Array | null {
 export async function streamGroqOrpheusSingleChunk(
   cleanText: string,
   emotion?: string,
-  timeoutMs = 2800
+  timeoutMs = 1800
 ): Promise<Response | null> {
+  if (isOrpheusDisabledByEnv()) return null;
   const apiKey = process.env.GROQ_API_KEY?.trim();
   if (!apiKey || apiKey.startsWith("your_")) return null;
   if (isOrpheusInCooldown()) return null;
@@ -264,35 +294,28 @@ export async function streamGroqOrpheusSingleChunk(
 
     if (!res.ok || !res.body) {
       const errText = await res.text().catch(() => "");
-      if (errText.includes("model_terms_required")) {
-        orpheusCooldownUntil = Date.now() + 60_000;
-        console.warn("[TTS Groq Orpheus] Model terms not yet accepted — falling back to Edge Neural v2");
-      } else if (res.status === 429) {
-        orpheusCooldownUntil = Date.now() + 30_000;
-        console.warn("[TTS Groq Orpheus] Rate limited (429) — falling back to Edge Neural v2");
-      } else {
-        console.warn(`[TTS Groq Orpheus] HTTP ${res.status}:`, errText.slice(0, 180));
-      }
+      recordOrpheusFailure(res.status, errText);
       return null;
     }
 
     return res;
   } catch (err) {
-    console.warn("[TTS Groq Orpheus] Stream fallback to Edge Neural v2:", err instanceof Error ? err.message : err);
+    recordOrpheusFailure(null, err instanceof Error ? err.message : String(err));
     return null;
   }
 }
 
 /**
  * Synthesizes speech via Groq Orpheus v1 English (`autumn`).
- * Returns null cleanly (and sets a short circuit-breaker cooldown) if GROQ_API_KEY
- * is absent, terms are not yet accepted, or Groq is temporarily rate-limited.
+ * Returns null cleanly (and sets a circuit-breaker cooldown) if GROQ_API_KEY
+ * is absent, terms are not yet accepted, or Groq is temporarily unavailable.
  */
 export async function synthesizeGroqOrpheusTTS(
   cleanText: string,
   emotion?: string,
-  timeoutMs = 2800
+  timeoutMs = 2200
 ): Promise<Uint8Array | null> {
+  if (isOrpheusDisabledByEnv()) return null;
   const apiKey = process.env.GROQ_API_KEY?.trim();
   if (!apiKey || apiKey.startsWith("your_")) return null;
   if (isOrpheusInCooldown()) return null;
@@ -322,16 +345,7 @@ export async function synthesizeGroqOrpheusTTS(
 
     if (!res.ok) {
       const errText = await res.text().catch(() => "");
-      if (errText.includes("model_terms_required")) {
-        // Short 60s cooldown so once terms are accepted, Orpheus activates automatically
-        orpheusCooldownUntil = Date.now() + 60_000;
-        console.warn("[TTS Groq Orpheus] Model terms not yet accepted — falling back to Edge Neural v2");
-      } else if (res.status === 429) {
-        orpheusCooldownUntil = Date.now() + 30_000;
-        console.warn("[TTS Groq Orpheus] Rate limited (429) — falling back to Edge Neural v2");
-      } else {
-        console.warn(`[TTS Groq Orpheus] HTTP ${res.status}:`, errText.slice(0, 180));
-      }
+      recordOrpheusFailure(res.status, errText);
       return null;
     }
 
@@ -345,7 +359,7 @@ export async function synthesizeGroqOrpheusTTS(
     if (results.some((r) => !r)) return null;
     return concatWavBuffers(results as Uint8Array[]);
   } catch (err) {
-    console.warn("[TTS Groq Orpheus] Falling back to Edge Neural v2:", err instanceof Error ? err.message : err);
+    recordOrpheusFailure(null, err instanceof Error ? err.message : String(err));
     return null;
   }
 }

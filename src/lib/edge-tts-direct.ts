@@ -410,9 +410,17 @@ interface WarmSocketEntry {
 }
 
 const MAX_WARM_SOCKETS = 2;
-const WARM_SOCKET_TTL_MS = 35_000;
+const WARM_SOCKET_TTL_MS = 15_000;
+const WARM_FIRST_BYTE_STALL_MS = 4_500;
 const warmSocketPool: WarmSocketEntry[] = [];
 let pendingWarmOpens = 0;
+
+export interface EdgeTTSStreamMeta {
+  usedWarmSocket: boolean;
+  handshakeMs: number;
+  firstByteMs: number;
+  attempt: number;
+}
 
 function sendSpeechConfig(ws: WebSocket): void {
   const timestamp = new Date().toUTCString();
@@ -457,7 +465,7 @@ function createEdgeWebSocket(timeoutMs: number): WebSocket {
       Origin: "chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold",
       "User-Agent":
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36 Edg/143.0.0.0",
-      "Accept-Encoding": "gzip, deflate, br, zstd",
+      "Accept-Encoding": "gzip, deflate, br",
       "Accept-Language": "en-US,en;q=0.9",
       Cookie: `muid=${muid};`,
     },
@@ -485,6 +493,7 @@ function popWarmEdgeSocket(): WebSocket | null {
     if (entry.ws.readyState === WebSocket.OPEN) {
       entry.ws.removeAllListeners("close");
       entry.ws.removeAllListeners("error");
+      (entry.ws as unknown as { _socket?: { ref?: () => void } })._socket?.ref?.();
       return entry.ws;
     }
     try {
@@ -492,6 +501,19 @@ function popWarmEdgeSocket(): WebSocket | null {
     } catch {}
   }
   return null;
+}
+
+/**
+ * Closes all idle pre-warmed Edge TTS sockets (useful for clean shutdown & test isolation).
+ */
+export function closeWarmEdgeTTSPool(): void {
+  while (warmSocketPool.length > 0) {
+    const entry = warmSocketPool.shift()!;
+    try {
+      entry.ws.terminate?.();
+      entry.ws.close();
+    } catch {}
+  }
 }
 
 /**
@@ -526,6 +548,8 @@ export function warmEdgeTTSPool(target = 1): void {
           }
           const entry: WarmSocketEntry = { ws, createdAt: Date.now() };
           warmSocketPool.push(entry);
+          // Don't let idle pooled sockets pin Node/CI event loops on shutdown
+          (ws as unknown as { _socket?: { unref?: () => void } })._socket?.unref?.();
           const removeEntry = () => {
             const idx = warmSocketPool.indexOf(entry);
             if (idx >= 0) warmSocketPool.splice(idx, 1);
@@ -575,9 +599,11 @@ export async function* streamEdgeTTSDirect(
   rate = "+0%",
   pitch = "+0Hz",
   volume = "+0%",
-  timeoutMs = 18000
+  timeoutMs = 18000,
+  onMeta?: (meta: EdgeTTSStreamMeta) => void
 ): AsyncGenerator<Uint8Array> {
   for (let attempt = 0; attempt < 2; attempt++) {
+    const attemptStart = performance.now();
     const warmWs = attempt === 0 ? popWarmEdgeSocket() : null;
     const isPreWarmed = warmWs !== null;
     const ws = warmWs ?? createEdgeWebSocket(timeoutMs);
@@ -590,6 +616,7 @@ export async function* streamEdgeTTSDirect(
     let done = false;
     let retryAllowed = false;
     let emittedAny = false;
+    let handshakeMs = isPreWarmed ? 0 : -1;
 
     const wake = () => {
       const fn = notify;
@@ -600,6 +627,7 @@ export async function* streamEdgeTTSDirect(
     const closeAll = () => {
       done = true;
       clearTimeout(timer);
+      if (warmStallTimer) clearTimeout(warmStallTimer);
       try {
         ws.close();
       } catch {}
@@ -607,6 +635,17 @@ export async function* streamEdgeTTSDirect(
     };
 
     const timer = setTimeout(closeAll, timeoutMs);
+    // If a pooled warm socket was silently half-closed by an intermediary/upstream,
+    // fail over to a fresh cold socket quickly instead of hanging for timeoutMs (18s).
+    const warmStallTimer =
+      isPreWarmed && attempt === 0
+        ? setTimeout(() => {
+            if (!emittedAny) {
+              retryAllowed = true;
+              closeAll();
+            }
+          }, Math.min(timeoutMs, WARM_FIRST_BYTE_STALL_MS))
+        : null;
 
     ws.on("unexpected-response", (_req, res) => {
       if (res.statusCode === 403 && res.headers.date && !emittedAny && attempt === 0) {
@@ -628,6 +667,7 @@ export async function* streamEdgeTTSDirect(
         if (headerText.includes("Path:audio")) {
           const payload = buf.subarray(2 + headerLen);
           if (payload.length > 0) {
+            if (warmStallTimer) clearTimeout(warmStallTimer);
             queue.push(new Uint8Array(payload));
             wake();
           }
@@ -662,6 +702,7 @@ export async function* streamEdgeTTSDirect(
       }
     } else {
       ws.on("open", () => {
+        handshakeMs = Math.max(0, Math.round(performance.now() - attemptStart));
         try {
           sendSpeechConfig(ws);
           sendSsmlFrame(ws, text, voice, rate, pitch, volume);
@@ -674,7 +715,15 @@ export async function* streamEdgeTTSDirect(
     try {
       while (true) {
         if (queue.length > 0) {
-          emittedAny = true;
+          if (!emittedAny) {
+            emittedAny = true;
+            onMeta?.({
+              usedWarmSocket: isPreWarmed,
+              handshakeMs: Math.max(0, handshakeMs),
+              firstByteMs: Math.max(0, Math.round(performance.now() - attemptStart)),
+              attempt,
+            });
+          }
           yield queue.shift()!;
           continue;
         }
@@ -685,6 +734,7 @@ export async function* streamEdgeTTSDirect(
       }
     } finally {
       clearTimeout(timer);
+      if (warmStallTimer) clearTimeout(warmStallTimer);
       try {
         ws.close();
       } catch {}

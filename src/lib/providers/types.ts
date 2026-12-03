@@ -13,6 +13,13 @@ export interface ProviderCapabilities {
   supportsToolUse: boolean;
 }
 
+export interface RouteExecutionMeta {
+  provider: string;
+  model: string;
+  fallbackUsed: boolean;
+  switchReason?: string;
+}
+
 export interface ProviderOptions {
   temperature?: number;
   top_p?: number;
@@ -23,6 +30,8 @@ export interface ProviderOptions {
   stream?: boolean;
   /** Prefer lowest-TTFT provider (Groq when configured) for real-time voice calls */
   preferFastProvider?: boolean;
+  /** Optional hook receiving the resolved provider/model & whether fallback triggered */
+  onRouteMeta?: (meta: RouteExecutionMeta) => void;
 }
 
 export interface ChatProvider {

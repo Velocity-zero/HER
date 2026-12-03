@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState, useCallback } from "react";
 import { VoicePlayer, type AudioFrequencyBands } from "./voice-player";
 import { SentenceChunker } from "./sentence-chunker";
+import { recordCallFirstSentenceChunk } from "./call-latency-profiler";
 
 export interface UseVoicePlayerOptions {
   onSentenceStart?: (sentence: string) => void;
@@ -50,6 +51,7 @@ export function useVoicePlayer(options: UseVoicePlayerOptions = {}) {
     });
 
     const chunker = new SentenceChunker((sentence) => {
+      recordCallFirstSentenceChunk();
       player.enqueue(sentence);
     });
 
@@ -120,6 +122,10 @@ export function useVoicePlayer(options: UseVoicePlayerOptions = {}) {
     playerRef.current?.warmup();
   }, []);
 
+  const resumeIfNeeded = useCallback(() => {
+    playerRef.current?.resumeIfNeeded();
+  }, []);
+
   const clearVoiceError = useCallback(() => {
     setVoiceError(null);
   }, []);
@@ -136,6 +142,7 @@ export function useVoicePlayer(options: UseVoicePlayerOptions = {}) {
     stopSpeaking,
     unlockAudio,
     warmup,
+    resumeIfNeeded,
     getVolume,
     getFrequencyBands,
   };

@@ -10,6 +10,11 @@
  */
 
 import { SATYA_VOICE, cleanTextForSpeech } from "./voice-styles";
+import {
+  recordCallTtsRequestStart,
+  recordCallTtsFirstByte,
+  recordCallAudioPlayStart,
+} from "./call-latency-profiler";
 
 export interface AudioFrequencyBands {
   low: number;
@@ -77,11 +82,30 @@ export class VoicePlayer {
       this.analyser.smoothingTimeConstant = 0.78;
       this.analyser.connect(this.audioCtx.destination);
       this.frequencyDataArray = new Uint8Array(this.analyser.frequencyBinCount);
+      this.audioCtx.addEventListener?.("statechange", () => {
+        const state = this.audioCtx?.state as string | undefined;
+        if (this.isPlaying && (state === "suspended" || state === "interrupted")) {
+          this.audioCtx?.resume().catch(() => {});
+        }
+      });
     }
-    if (this.audioCtx.state === "suspended") {
+    const state = this.audioCtx.state as string;
+    if (state === "suspended" || state === "interrupted") {
       this.audioCtx.resume().catch(() => {});
     }
     return this.audioCtx;
+  }
+
+  /**
+   * Ensures Web Audio stays awake across mobile screen-dim / visibility transitions
+   * without creating unnecessary audio graphs when idle.
+   */
+  public resumeIfNeeded(): void {
+    if (!this.audioCtx || this.audioCtx.state === "closed") return;
+    const state = this.audioCtx.state as string;
+    if (state === "suspended" || state === "interrupted") {
+      this.audioCtx.resume().catch(() => {});
+    }
   }
 
   /**
@@ -139,6 +163,7 @@ export class VoicePlayer {
     };
 
     if (isFirstInBurst) {
+      recordCallTtsRequestStart();
       item.streamResponsePromise = this.fetchTTSStream(ttsText, signal, mySession);
     } else {
       item.decodedBufferPromise = this.fetchAndDecodeAudio(ttsText, signal, mySession);
@@ -300,7 +325,10 @@ export class VoicePlayer {
       };
       signal?.addEventListener("abort", onAbort, { once: true });
 
-      audio.onplaying = markStarted;
+      audio.onplaying = () => {
+        markStarted();
+        recordCallAudioPlayStart();
+      };
       audio.onended = () => finish(true);
       audio.onerror = () => finish(startedCaption);
 
@@ -415,6 +443,11 @@ export class VoicePlayer {
             }
 
             if (!firstRead.done && firstRead.value && firstRead.value.byteLength > 0) {
+              recordCallTtsFirstByte({
+                provider: res.headers.get("x-tts-engine"),
+                cache: res.headers.get("x-audio-cache"),
+                edgeWarm: res.headers.get("x-tts-edge-warm"),
+              });
               const contentType = (res.headers.get("content-type") || "").toLowerCase();
               const isMpegStream = contentType.includes("audio/mpeg") || contentType.includes("audio/mp3");
               const canStreamMSE =
@@ -574,6 +607,7 @@ export class VoicePlayer {
 
       try {
         source.start(startAt);
+        recordCallAudioPlayStart(delayUntilStartMs);
       } catch (err) {
         clearTimeout(watchdog);
         console.warn("[VoicePlayer] Source start failed:", err);

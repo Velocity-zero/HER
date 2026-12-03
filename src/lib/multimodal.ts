@@ -22,6 +22,10 @@ import { DEFAULT_GROQ_CHAT_MODEL, GROQ_CHAT_BASE_URL } from "./providers/GroqPro
 
 // ── NVIDIA Chat Helper (server-side only) ──────────────────
 
+// Module-level cache of HTTP 404/410 EOL models so background memory/ranking calls
+// never repeatedly waste 200ms+ hitting deprecated NVIDIA NIM endpoints.
+const failedNvidiaChatModels = new Set<string>();
+
 /**
  * Minimal non-streaming orchestration call (used by memory extraction,
  * vision voice refinement, and image prompt enhancement).
@@ -51,7 +55,7 @@ export async function nvidiaChat(
         NVIDIA_CHAT_MODEL,
         ...RECOMMENDED_NVIDIA_CHAT_MODELS.slice(0, 3),
       ])
-    );
+    ).filter((m) => !failedNvidiaChatModels.has(m));
 
     for (const modelToUse of candidates) {
       try {
@@ -82,6 +86,7 @@ export async function nvidiaChat(
         if (!res.ok) {
           const errBody = await res.text().catch(() => "");
           if (res.status === 404 || res.status === 410) {
+            failedNvidiaChatModels.add(modelToUse);
             lastError = new Error(`NVIDIA chat error (${res.status}): ${errBody.slice(0, 150)}`);
             continue;
           }

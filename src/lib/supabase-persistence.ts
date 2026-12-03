@@ -332,6 +332,7 @@ export interface DbMessage {
   content: string;
   created_at: string;
   image_url: string | null;
+  client_message_id?: string | null;
   audio_url?: string | null;
   audio_duration?: number | null;
   is_voice_note?: boolean | null;
@@ -372,7 +373,7 @@ export async function getConversationMessages(
   if (!client) return [];
 
   try {
-    const fullSelect = "id, role, content, created_at, image_url, audio_url, audio_duration, is_voice_note, voice_emotion, reply_to_id, reply_to_content, reply_to_role, reactions, edited_at, is_deleted";
+    const fullSelect = "id, client_message_id, role, content, created_at, image_url, audio_url, audio_duration, is_voice_note, voice_emotion, reply_to_id, reply_to_content, reply_to_role, reactions, edited_at, is_deleted";
     const baseSelect = "id, role, content, created_at, image_url, reply_to_id, reply_to_content, reply_to_role, reactions, edited_at, is_deleted";
 
     let { data, error } = await client
@@ -423,7 +424,7 @@ export async function getOlderMessages(
   if (!client) return [];
 
   try {
-    const fullSelect = "id, role, content, created_at, image_url, audio_url, audio_duration, is_voice_note, voice_emotion, reply_to_id, reply_to_content, reply_to_role, reactions, edited_at, is_deleted";
+    const fullSelect = "id, client_message_id, role, content, created_at, image_url, audio_url, audio_duration, is_voice_note, voice_emotion, reply_to_id, reply_to_content, reply_to_role, reactions, edited_at, is_deleted";
     const baseSelect = "id, role, content, created_at, image_url, reply_to_id, reply_to_content, reply_to_role, reactions, edited_at, is_deleted";
 
     let { data, error } = await client

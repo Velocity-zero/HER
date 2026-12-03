@@ -160,6 +160,11 @@ export class LLMRouter {
         console.log(`[HER ROUTER] Attempting primary provider (${primary.providerName} / ${primary.modelName})`);
       }
       text = await primary.generate(messages, options);
+      options.onRouteMeta?.({
+        provider: primary.providerName,
+        model: primary.modelName,
+        fallbackUsed: false,
+      });
       this.updateSuccessHealth(primary.providerName, Date.now() - startTime);
     } catch (err) {
       switchReason = (err as Error).message;
@@ -172,6 +177,12 @@ export class LLMRouter {
       activeProvider = fallback;
       const fallbackStart = Date.now();
       text = await fallback.generate(messages, options);
+      options.onRouteMeta?.({
+        provider: fallback.providerName,
+        model: fallback.modelName,
+        fallbackUsed: true,
+        switchReason,
+      });
       this.updateSuccessHealth(fallback.providerName, Date.now() - fallbackStart);
     }
 
@@ -222,6 +233,13 @@ export class LLMRouter {
         console.log(`[HER ROUTER] Starting stream on primary provider (${primary.providerName} / ${primary.modelName})`);
       }
       for await (const chunk of primary.stream(messages, options)) {
+        if (chunksEmitted === 0) {
+          options.onRouteMeta?.({
+            provider: primary.providerName,
+            model: primary.modelName,
+            fallbackUsed: false,
+          });
+        }
         chunksEmitted++;
         fullText += chunk;
         yield chunk;
@@ -245,6 +263,14 @@ export class LLMRouter {
       const fallbackStart = Date.now();
 
       for await (const chunk of fallback.stream(messages, options)) {
+        if (chunksEmitted === 0) {
+          options.onRouteMeta?.({
+            provider: fallback.providerName,
+            model: fallback.modelName,
+            fallbackUsed: true,
+            switchReason,
+          });
+        }
         chunksEmitted++;
         fullText += chunk;
         yield chunk;

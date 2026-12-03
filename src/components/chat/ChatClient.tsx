@@ -22,7 +22,21 @@ import { analyzeInteractionPattern, saveInteractionPattern } from "@/lib/interac
 import { selectResponseMode } from "@/lib/response-mode";
 import { checkRepetition } from "@/lib/anti-repetition-runtime";
 import { authFetch } from "@/lib/utils";
+import { getCurrentSession } from "@/lib/auth";
 import { logPipelineStage } from "@/lib/pipeline-logger";
+import {
+  appendUserMessageToHistory,
+  appendAssistantPlaceholder,
+  updateAssistantMessageContent,
+  finalizeAbortedAssistantMessage,
+  buildApiChatMessages,
+  mergeIncomingDbMessages,
+  ConversationIdCoordinator,
+} from "@/lib/chat-turn-state";
+import {
+  recordCallChatServerHeaders,
+  recordCallFirstToken,
+} from "@/lib/call-latency-profiler";
 import {
   initPersistence,
   getDeviceUserId,
@@ -92,13 +106,14 @@ function sanitizeReactions(raw: unknown): Record<string, string[]> | undefined {
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
-function dbMessageToUiMessage(dbMsg: DbMessage): Message {
+function dbMessageToUiMessage(dbMsg: DbMessage): Message & { clientMessageId?: string | null } {
   const cleanReactions = sanitizeReactions(dbMsg.reactions);
   return {
     id: dbMsg.id,
     role: dbMsg.role,
     content: dbMsg.content.replace(/\s*\[user reacted to this: [^\]]*\]/g, ""),
     timestamp: new Date(dbMsg.created_at).getTime(),
+    ...(dbMsg.client_message_id ? { clientMessageId: dbMsg.client_message_id } : {}),
     ...(dbMsg.image_url ? { image: dbMsg.image_url } : {}),
     ...(dbMsg.audio_url ? { audioUrl: dbMsg.audio_url } : {}),
     ...(typeof dbMsg.audio_duration === "number" ? { audioDuration: dbMsg.audio_duration } : {}),
@@ -135,6 +150,10 @@ export default function ChatClient() {
   accessTokenRef.current = session?.access_token ?? null;
   const userIdRef = useRef<string | null>(null);
   userIdRef.current = user?.id ?? null;
+  const isAuthenticatedRef = useRef<boolean>(false);
+  isAuthenticatedRef.current = isAuthenticated;
+  const authLoadingRef = useRef<boolean>(true);
+  authLoadingRef.current = authLoading;
 
   const [surfaceCopy, setSurfaceCopy] = useState<SurfaceCopyBundle>(getBaselineSurfaceCopyBundle);
   const [messages, setMessages] = useState<Message[]>(() => [createGreeting(GREETING_POOL[0])]);
@@ -154,6 +173,7 @@ export default function ChatClient() {
   const [loadingOlder, setLoadingOlder] = useState(false);
 
   const sendingRef = useRef(false);
+  const pendingVoiceTurnRef = useRef<{ text: string; emotion?: VoiceEmotion } | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const autoImageAbortRef = useRef<AbortController | null>(null);
   const explicitImageAbortRef = useRef<AbortController | null>(null);
@@ -174,19 +194,58 @@ export default function ChatClient() {
 
   const [rapportLevel, setRapportLevel] = useState<RapportLevel>(0);
   const rapportStatsRef = useRef({ totalConversations: 0, totalUserMessages: 0 });
-  const [memoryContext, setMemoryContext] = useState<string | null>(null);
-  const [interactionContext, setInteractionContext] = useState<string | null>(null);
 
+  // Synchronous ref mirrors eliminate stale closures across rapid voice turns,
+  // throttled call-mode UI updates, and async auth hydration.
   const messagesRef = useRef(messages);
-  messagesRef.current = messages;
+  const memoryContextRef = useRef<string | null>(null);
+  const interactionContextRef = useRef<string | null>(null);
+  const convoCoordinatorRef = useRef(new ConversationIdCoordinator());
   const surfaceCopyRef = useRef(surfaceCopy);
   surfaceCopyRef.current = surfaceCopy;
+
+  const commitMessages = useCallback(
+    (updater: Message[] | ((prev: Message[]) => Message[])) => {
+      const next =
+        typeof updater === "function" ? updater(messagesRef.current) : updater;
+      messagesRef.current = next;
+      setMessages(next);
+      return next;
+    },
+    []
+  );
+
+  const setMemoryContextSynced = useCallback((ctx: string | null) => {
+    memoryContextRef.current = ctx;
+  }, []);
+
+  const setInteractionContextSynced = useCallback((ctx: string | null) => {
+    interactionContextRef.current = ctx;
+  }, []);
+
+  const setActiveConvoIdSynced = useCallback((id: string | null) => {
+    convoCoordinatorRef.current.setCurrent(id);
+    setActiveConvoId(id);
+  }, []);
+
+  const extractMemoryRef = useRef<(msgs: Message[]) => void>(() => {});
+  extractMemoryRef.current = (msgs: Message[]) => {
+    extractAndRefreshMemories(
+      msgs,
+      accessTokenRef.current,
+      setMemoryContextSynced,
+      userIdRef.current
+    );
+  };
 
   const handleSendVoiceMessageRef = useRef<(text: string, emotion?: VoiceEmotion) => void>(() => {});
   const phoneCall = usePhoneCall({
     messagesRef,
     abortRef,
     onVoiceTranscript: (text, emotion) => handleSendVoiceMessageRef.current(text, emotion),
+    onCallEnd: () => {
+      extractMemoryRef.current(messagesRef.current);
+    },
   });
 
   // Defer SW auto-reloads while on a live call or mid-reply
@@ -195,22 +254,36 @@ export default function ChatClient() {
     return () => setAppBusyForReload("chat-activity", false);
   }, [phoneCall.isCallOpen, isTyping, isStreaming]);
 
-  const extractMemoryRef = useRef<(msgs: Message[]) => void>(() => {});
-  extractMemoryRef.current = (msgs: Message[]) => {
-    extractAndRefreshMemories(msgs, accessTokenRef.current, setMemoryContext);
-  };
-
   const handleReactionRef = useRef<(messageId: string, emoji: string, reactor: "user" | "her") => void>(() => {});
 
-  // Load rapport stats + cross-conversation memory on mount
+  // Load rapport stats + cross-conversation memory AFTER auth resolves (and reload on sign-in/out).
+  // Waiting for !authLoading prevents racing AuthProvider with a null accessToken or guest device ID.
   useEffect(() => {
+    if (authLoading) return;
+
     let cancelled = false;
     (async () => {
       try {
-        const userId = await getEffectiveUserId();
+        const userId = user?.id ?? (await getEffectiveUserId());
+        const token = session?.access_token ?? accessTokenRef.current;
         if (cancelled) return;
 
-        const initialCtx = messagesRef.current
+        // Ensure profile row exists for the resolved identity
+        initPersistence().catch(() => {});
+
+        // Reset stale cross-user memory state if user signed out
+        if (!isAuthenticated) {
+          setMemoryContextSynced(null);
+          setInteractionContextSynced(null);
+          rapportStatsRef.current = { totalConversations: 0, totalUserMessages: 0 };
+        }
+
+        const sourceMessages =
+          messagesRef.current.length > 1
+            ? messagesRef.current
+            : (loadSession()?.messages ?? messagesRef.current);
+
+        const initialCtx = sourceMessages
           .filter((m) => m.id !== "greeting")
           .slice(-4)
           .map((m) => m.content)
@@ -220,8 +293,8 @@ export default function ChatClient() {
 
         const [stats, memRes] = await Promise.all([
           getUserRapportStats(userId).catch(() => ({ totalConversations: 0, totalUserMessages: 0 })),
-          authFetch(`/api/memory?userId=${encodeURIComponent(userId)}${ctxParam}`, {}, accessTokenRef.current)
-            .then((r) => r.json())
+          authFetch(`/api/memory?userId=${encodeURIComponent(userId)}${ctxParam}`, {}, token)
+            .then((r) => (r.ok ? r.json() : { memoryContext: null }))
             .catch(() => ({ memoryContext: null })),
         ]);
         if (cancelled) return;
@@ -234,11 +307,11 @@ export default function ChatClient() {
         if (level > 0 && messagesRef.current.length === 1 && messagesRef.current[0].id === "greeting") {
           const freshCopy = createSurfaceCopyBundle(level);
           setSurfaceCopy(freshCopy);
-          setMessages([createGreeting(freshCopy.greeting)]);
+          commitMessages([createGreeting(freshCopy.greeting)]);
         }
 
         if (memRes?.memoryContext) {
-          setMemoryContext(memRes.memoryContext);
+          setMemoryContextSynced(memRes.memoryContext);
           debug("[HER] Memory loaded");
         } else if (stats.totalConversations >= 2) {
           const bfRes = await authFetch(
@@ -248,21 +321,21 @@ export default function ChatClient() {
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({ userId }),
             },
-            accessTokenRef.current
+            token
           )
-            .then((r) => r.json())
+            .then((r) => (r.ok ? r.json() : null))
             .catch(() => null);
           if (cancelled) return;
           if (bfRes?.extracted > 0) {
             const refreshed = await authFetch(
               `/api/memory?userId=${encodeURIComponent(userId)}${ctxParam}`,
               {},
-              accessTokenRef.current
+              token
             )
-              .then((r) => r.json())
+              .then((r) => (r.ok ? r.json() : null))
               .catch(() => null);
             if (!cancelled && refreshed?.memoryContext) {
-              setMemoryContext(refreshed.memoryContext);
+              setMemoryContextSynced(refreshed.memoryContext);
             }
           }
         }
@@ -271,26 +344,42 @@ export default function ChatClient() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [
+    authLoading,
+    isAuthenticated,
+    user?.id,
+    session?.access_token,
+    commitMessages,
+    setMemoryContextSynced,
+    setInteractionContextSynced,
+  ]);
 
-  // Load behavioral interaction signals per conversation
+  // Load behavioral interaction signals per conversation once auth resolves
   useEffect(() => {
-    getEffectiveUserId()
-      .then((userId) => {
+    if (authLoading) return;
+    let cancelled = false;
+    const token = session?.access_token ?? accessTokenRef.current;
+
+    (async () => {
+      try {
+        const userId = user?.id ?? (await getEffectiveUserId());
+        if (cancelled) return;
         const url =
           `/api/interaction?userId=${encodeURIComponent(userId)}` +
           (activeConvoId ? `&conversationId=${encodeURIComponent(activeConvoId)}` : "");
-        authFetch(url, {}, accessTokenRef.current)
-          .then((res) => res.json())
-          .then((data) => {
-            if (typeof data?.interactionContext === "string" || data?.interactionContext === null) {
-              setInteractionContext(data.interactionContext);
-            }
-          })
-          .catch(() => {});
-      })
-      .catch(() => {});
-  }, [activeConvoId]);
+        const res = await authFetch(url, {}, token);
+        if (!res.ok || cancelled) return;
+        const data = await res.json();
+        if (!cancelled && (typeof data?.interactionContext === "string" || data?.interactionContext === null)) {
+          setInteractionContextSynced(data.interactionContext);
+        }
+      } catch {}
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [authLoading, isAuthenticated, user?.id, session?.access_token, activeConvoId, setInteractionContextSynced]);
 
   // Hydrate local session on mount
   useEffect(() => {
@@ -298,16 +387,14 @@ export default function ChatClient() {
     const freshCopy = createSurfaceCopyBundle(rapportLevel);
     setSurfaceCopy(freshCopy);
     if (saved && saved.messages.length > 0) {
-      setMessages(saved.messages);
+      commitMessages(saved.messages);
     } else {
-      setMessages([createGreeting(freshCopy.greeting)]);
+      commitMessages([createGreeting(freshCopy.greeting)]);
     }
     setHydrated(true);
 
     const storedConvoId = getActiveConversationId();
-    if (storedConvoId) setActiveConvoId(storedConvoId);
-
-    initPersistence().catch(() => {});
+    if (storedConvoId) setActiveConvoIdSynced(storedConvoId);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -353,11 +440,15 @@ export default function ChatClient() {
     const storedGreeting = loadConversationGreeting(conversationId);
 
     if (dbMessages.length > 0) {
-      const uiMessages: Message[] = dbMessages.map(dbMessageToUiMessage);
+      const uiMessages: Message[] = dbMessages.map((dbMsg) => {
+        // eslint-disable-next-line @typescript-eslint/no-unused-vars
+        const { clientMessageId: _cid, ...uiMsg } = dbMessageToUiMessage(dbMsg);
+        return uiMsg;
+      });
       if (storedGreeting) {
         uiMessages.unshift(createGreeting(storedGreeting));
       }
-      setMessages(uiMessages);
+      commitMessages(uiMessages);
       setHasMoreMessages(total > dbMessages.length);
 
       const convoCtx = uiMessages
@@ -367,7 +458,8 @@ export default function ChatClient() {
         .join(" ")
         .slice(0, 300);
       if (convoCtx) {
-        getEffectiveUserId()
+        const uidPromise = userIdRef.current ? Promise.resolve(userIdRef.current) : getEffectiveUserId();
+        uidPromise
           .then((uid) =>
             authFetch(
               `/api/memory?userId=${encodeURIComponent(uid)}&context=${encodeURIComponent(convoCtx)}`,
@@ -375,19 +467,19 @@ export default function ChatClient() {
               accessTokenRef.current
             )
           )
-          .then((r) => r.json())
+          .then((r) => (r.ok ? r.json() : null))
           .then((d) => {
-            if (d?.memoryContext) setMemoryContext(d.memoryContext);
+            if (d?.memoryContext) setMemoryContextSynced(d.memoryContext);
           })
           .catch(() => {});
       }
     } else {
       const greetingText = storedGreeting ?? surfaceCopyRef.current.greeting;
-      setMessages([createGreeting(greetingText)]);
+      commitMessages([createGreeting(greetingText)]);
       setHasMoreMessages(false);
     }
 
-    setActiveConvoId(conversationId);
+    setActiveConvoIdSynced(conversationId);
     setActiveConversationId(conversationId);
     activeConvoLastMessageAtRef.current =
       dbMessages.length > 0 ? dbMessages[dbMessages.length - 1].created_at : null;
@@ -401,7 +493,7 @@ export default function ChatClient() {
     setSessionKey((k) => k + 1);
     setForceScrollTrigger((n) => n + 1);
     setError(null);
-  }, []);
+  }, [commitMessages, setActiveConvoIdSynced, setMemoryContextSynced]);
 
   const loadConvoRef = useRef(loadConversationMessages);
   loadConvoRef.current = loadConversationMessages;
@@ -469,26 +561,23 @@ export default function ChatClient() {
     const convos = await listUserConversations(user.id);
     setConversations(convos);
 
-    if (activeConvoId && !sendingRef.current && !loadingConvo) {
-      const activeSummary = convos.find((c) => c.id === activeConvoId);
+    const currentConvoId = convoCoordinatorRef.current.getCurrent() ?? activeConvoId;
+    if (currentConvoId && !sendingRef.current && !loadingConvo) {
+      const activeSummary = convos.find((c) => c.id === currentConvoId);
       const serverTs = activeSummary?.last_message_at ?? null;
       if (serverTs && activeConvoLastMessageAtRef.current && serverTs > activeConvoLastMessageAtRef.current) {
         activeConvoLastMessageAtRef.current = serverTs;
-        const latestDb = await getConversationMessages(activeConvoId).catch(() => []);
-        if (latestDb.length > 0 && getActiveConversationId() === activeConvoId) {
+        const latestDb = await getConversationMessages(currentConvoId).catch(() => []);
+        if (latestDb.length > 0 && getActiveConversationId() === currentConvoId) {
           const latestUi = latestDb.map(dbMessageToUiMessage);
-          setMessages((prev) => {
-            const existingIds = new Set(prev.map((m) => m.id));
-            const incoming = latestUi.filter((m) => !existingIds.has(m.id));
-            return incoming.length > 0 ? [...prev, ...incoming] : prev;
-          });
-          markConversationSeen(activeConvoId);
+          commitMessages((prev) => mergeIncomingDbMessages(prev, latestUi));
+          markConversationSeen(currentConvoId);
         }
       } else if (serverTs && !activeConvoLastMessageAtRef.current) {
         activeConvoLastMessageAtRef.current = serverTs;
       }
     }
-  }, [isAuthenticated, user?.id, activeConvoId, loadingConvo]);
+  }, [isAuthenticated, user?.id, activeConvoId, loadingConvo, commitMessages]);
 
   const unreadIds = useMemo(
     () => getUnreadConversationIds(conversations, activeConvoId),
@@ -523,10 +612,14 @@ export default function ChatClient() {
     try {
       const older = await getOlderMessages(activeConvoId, new Date(oldest.timestamp).toISOString());
       if (older.length > 0) {
-        const olderUi = older.map(dbMessageToUiMessage);
+        const olderUi = older.map((dbMsg) => {
+          // eslint-disable-next-line @typescript-eslint/no-unused-vars
+          const { clientMessageId: _cid, ...uiMsg } = dbMessageToUiMessage(dbMsg);
+          return uiMsg;
+        });
         const existingIds = new Set(current.map((m) => m.id));
         const fresh = olderUi.filter((m) => !existingIds.has(m.id));
-        if (fresh.length > 0) setMessages([...fresh, ...current]);
+        if (fresh.length > 0) commitMessages([...fresh, ...current]);
         if (older.length < MESSAGES_PAGE_SIZE) setHasMoreMessages(false);
       } else {
         setHasMoreMessages(false);
@@ -536,7 +629,7 @@ export default function ChatClient() {
     } finally {
       setLoadingOlder(false);
     }
-  }, [activeConvoId, loadingOlder, hasMoreMessages]);
+  }, [activeConvoId, loadingOlder, hasMoreMessages, commitMessages]);
 
   const LOCAL_IMAGE = useMemo(
     () => [surfaceCopy.imageGeneratingLabel, "working on it…"],
@@ -589,80 +682,110 @@ export default function ChatClient() {
 
       if (!isRetry) setReplyingTo(null);
 
-      const updatedMessages: Message[] = isRetry
-        ? messagesRef.current
-        : [...messagesRef.current, userMessage];
+      const updatedMessages: Message[] = appendUserMessageToHistory(
+        messagesRef.current,
+        userMessage,
+        isRetry
+      );
       if (!isRetry) {
-        messagesRef.current = updatedMessages;
-        setMessages(updatedMessages);
+        commitMessages(updatedMessages);
       }
       setIsTyping(true);
       setForceScrollTrigger((n) => n + 1);
 
-      // Compute userMsgCount & continuity ONCE per turn (eliminates redundant scans)
+      // Compute userMsgCount ONCE per turn
       const userMsgCount = updatedMessages.filter((m) => m.role === "user").length;
 
-      // P0 Latency Fix: Resolve userId synchronously & run conversation creation IN PARALLEL
-      // with the LLM/API request instead of blocking first-turn TTFT on a Supabase DB round-trip.
-      const userId = userIdRef.current || getDeviceUserId();
-      const convoIdPromise: Promise<string | null> = isRetry
-        ? Promise.resolve(activeConvoId)
-        : activeConvoId
-        ? (() => {
-            maybeUpdateTitle(activeConvoId, userMsgCount, userMessage.content, setConversations);
-            return Promise.resolve(activeConvoId);
-          })()
-        : getOrCreateConversation(userId, userMessage.content)
-            .then((newId) => {
-              if (newId) {
-                setActiveConvoId(newId);
-                setActiveConversationId(newId);
-                const currentGreeting = messagesRef.current[0];
-                if (currentGreeting?.id === "greeting" && currentGreeting.content) {
-                  saveConversationGreeting(newId, currentGreeting.content);
-                }
-              }
-              return newId;
-            })
-            .catch(() => null);
+      // Resolve identity safely:
+      // - Fast synchronous path when auth has already settled (0ms)
+      // - If auth is still hydrating on cold boot, await getCurrentSession() so a
+      //   signed-in user is NEVER downgraded to an anonymous device UUID or guest token.
+      let userId = userIdRef.current;
+      let accessToken = accessTokenRef.current;
+      let authed = isAuthenticatedRef.current;
 
-      // Non-blocking background persistence of user message
-      if (!isRetry) {
-        convoIdPromise.then(async (resolvedConvoId) => {
-          if (!resolvedConvoId) return;
-          try {
-            let userImageUrl: string | undefined = image || undefined;
-            if (userImageUrl && isDataUrl(userImageUrl)) {
-              userImageUrl = await uploadDataUrlToStorage(userId, userImageUrl);
-            }
-            let userAudioUrl: string | undefined = userMessage.audioUrl;
-            if (userAudioUrl && isDataUrl(userAudioUrl)) {
-              userAudioUrl = await uploadAudioDataUrlToStorage(userId, userAudioUrl);
-            }
-            saveMessageToSupabase({
-              conversationId: resolvedConvoId,
-              userId,
-              role: "user",
-              content: userMessage.content,
-              imageUrl: userImageUrl,
-              audioUrl: userAudioUrl,
-              audioDuration: userMessage.audioDuration,
-              isVoiceNote: userMessage.isVoiceNote,
-              voiceEmotion: userMessage.voiceEmotion,
-              clientMessageId: userMessage.id,
-              ...(currentReply
-                ? {
-                    replyToId: currentReply.id,
-                    replyToContent: currentReply.content,
-                    replyToRole: currentReply.role,
-                  }
-                : {}),
-            }).catch(() => {});
-          } catch (err) {
-            console.warn("[Background persistence]", err);
-          }
-        });
+      if (!userId && authLoadingRef.current) {
+        const liveSession = await getCurrentSession().catch(() => null);
+        if (liveSession?.user?.id) {
+          userId = liveSession.user.id;
+          accessToken = liveSession.access_token ?? accessToken;
+          authed = true;
+          userIdRef.current = userId;
+          accessTokenRef.current = accessToken;
+          isAuthenticatedRef.current = true;
+        }
       }
+      const resolvedUserId = userId || getDeviceUserId();
+
+      // Single-flight conversation ID resolution (parallel with LLM, zero duplicate convos)
+      const existingConvoId = convoCoordinatorRef.current.getCurrent() ?? getActiveConversationId();
+      if (existingConvoId && !convoCoordinatorRef.current.getCurrent()) {
+        convoCoordinatorRef.current.setCurrent(existingConvoId);
+      }
+
+      const convoIdPromise: Promise<string | null> = isRetry
+        ? Promise.resolve(existingConvoId)
+        : existingConvoId
+        ? (() => {
+            maybeUpdateTitle(existingConvoId, userMsgCount, userMessage.content, setConversations);
+            return Promise.resolve(existingConvoId);
+          })()
+        : convoCoordinatorRef.current.resolveOrCreate(() =>
+            getOrCreateConversation(resolvedUserId, userMessage.content)
+              .then((newId) => {
+                if (newId) {
+                  setActiveConvoIdSynced(newId);
+                  setActiveConversationId(newId);
+                  const currentGreeting = messagesRef.current[0];
+                  if (currentGreeting?.id === "greeting" && currentGreeting.content) {
+                    saveConversationGreeting(newId, currentGreeting.content);
+                  }
+                }
+                return newId;
+              })
+              .catch(() => null)
+          );
+
+      // Non-blocking background persistence of user message (chained before assistant save
+      // so Supabase created_at ordering is always user -> assistant even on fast Groq calls)
+      const userSavePromise: Promise<void> = isRetry
+        ? Promise.resolve()
+        : convoIdPromise
+            .then(async (resolvedConvoId) => {
+              if (!resolvedConvoId) return;
+              try {
+                let userImageUrl: string | undefined = image || undefined;
+                if (userImageUrl && isDataUrl(userImageUrl)) {
+                  userImageUrl = await uploadDataUrlToStorage(resolvedUserId, userImageUrl);
+                }
+                let userAudioUrl: string | undefined = userMessage.audioUrl;
+                if (userAudioUrl && isDataUrl(userAudioUrl)) {
+                  userAudioUrl = await uploadAudioDataUrlToStorage(resolvedUserId, userAudioUrl);
+                }
+                await saveMessageToSupabase({
+                  conversationId: resolvedConvoId,
+                  userId: resolvedUserId,
+                  role: "user",
+                  content: userMessage.content,
+                  imageUrl: userImageUrl,
+                  audioUrl: userAudioUrl,
+                  audioDuration: userMessage.audioDuration,
+                  isVoiceNote: userMessage.isVoiceNote,
+                  voiceEmotion: userMessage.voiceEmotion,
+                  clientMessageId: userMessage.id,
+                  ...(currentReply
+                    ? {
+                        replyToId: currentReply.id,
+                        replyToContent: currentReply.content,
+                        replyToRole: currentReply.role,
+                      }
+                    : {}),
+                });
+              } catch (err) {
+                console.warn("[Background persistence]", err);
+              }
+            })
+            .catch(() => {});
 
       const herMessageId = generateId();
 
@@ -673,16 +796,12 @@ export default function ChatClient() {
           setIsTyping(false);
           setIsStreaming(true);
 
-          setMessages((prev) => [
-            ...prev,
-            {
-              id: herMessageId,
-              role: "assistant",
+          commitMessages((prev) =>
+            appendAssistantPlaceholder(prev, herMessageId, Date.now(), {
               content: pickRandom(LOCAL_VISION),
-              timestamp: Date.now(),
               isPlaceholder: true,
-            },
-          ]);
+            })
+          );
           setForceScrollTrigger((n) => n + 1);
 
           const res = await authFetch(
@@ -693,7 +812,7 @@ export default function ChatClient() {
               body: JSON.stringify({ image, prompt: visionPrompt }),
               signal: controller.signal,
             },
-            accessTokenRef.current
+            accessToken
           );
 
           if (!res.ok) {
@@ -704,7 +823,7 @@ export default function ChatClient() {
           const data = await res.json();
           if (!data.message) throw new Error(pickRandom(LOCAL_VISION_FAIL));
 
-          setMessages((prev) =>
+          commitMessages((prev) =>
             prev.map((m) =>
               m.id === herMessageId
                 ? { ...m, content: data.message, isPlaceholder: false, timestamp: Date.now() }
@@ -714,11 +833,26 @@ export default function ChatClient() {
           setForceScrollTrigger((n) => n + 1);
 
           const resolvedConvoId = await convoIdPromise;
-          persistAssistantMessage(resolvedConvoId, userId, data.message, herMessageId, undefined, refreshConversations);
+          userSavePromise
+            .then(() => {
+              activeConvoLastMessageAtRef.current = new Date().toISOString();
+              return persistAssistantMessage(
+                resolvedConvoId,
+                resolvedUserId,
+                data.message,
+                herMessageId,
+                undefined,
+                refreshConversations
+              );
+            })
+            .catch(() => {});
         } catch (err) {
-          if (err instanceof DOMException && err.name === "AbortError") return;
+          if (err instanceof DOMException && err.name === "AbortError") {
+            commitMessages((prev) => prev.filter((m) => m.id !== herMessageId));
+            return;
+          }
           setError(err instanceof Error ? err.message : "something went wrong");
-          setMessages((prev) => prev.filter((m) => m.id !== herMessageId));
+          commitMessages((prev) => prev.filter((m) => m.id !== herMessageId));
         } finally {
           setIsTyping(false);
           setIsStreaming(false);
@@ -734,16 +868,12 @@ export default function ChatClient() {
         const route = routeImageType(detectExplicitImageType(content));
 
         setIsTyping(false);
-        setMessages((prev) => [
-          ...prev,
-          {
-            id: herMessageId,
-            role: "assistant",
+        commitMessages((prev) =>
+          appendAssistantPlaceholder(prev, herMessageId, Date.now(), {
             content: pickRandom(LOCAL_IMAGE),
-            timestamp: Date.now(),
             imageLoading: true,
-          },
-        ]);
+          })
+        );
         setForceScrollTrigger((n) => n + 1);
 
         sendingRef.current = false;
@@ -775,7 +905,7 @@ export default function ChatClient() {
                 }),
                 signal: imgController.signal,
               },
-              accessTokenRef.current
+              accessToken
             );
 
             if (imgController.signal.aborted || !stillOnSameConversation()) return;
@@ -788,7 +918,7 @@ export default function ChatClient() {
             if (imgController.signal.aborted || !stillOnSameConversation()) return;
 
             const captionText = pickRandom(LOCAL_IMAGE_CAPTIONS);
-            setMessages((prev) =>
+            commitMessages((prev) =>
               prev.map((m) =>
                 m.id === herMessageId
                   ? { ...m, content: captionText, image: data.image, imageLoading: false, timestamp: Date.now() }
@@ -797,12 +927,21 @@ export default function ChatClient() {
             );
             setForceScrollTrigger((n) => n + 1);
 
-            persistAssistantMessage(startingConvoId, userId, captionText, herMessageId, data.image, refreshConversations);
+            await userSavePromise;
+            activeConvoLastMessageAtRef.current = new Date().toISOString();
+            persistAssistantMessage(
+              startingConvoId,
+              resolvedUserId,
+              captionText,
+              herMessageId,
+              data.image,
+              refreshConversations
+            );
           } catch (err) {
             if (err instanceof DOMException && err.name === "AbortError") return;
             if (!stillOnSameConversation()) return;
             setError(err instanceof Error ? err.message : "something went wrong");
-            setMessages((prev) => prev.filter((m) => m.id !== herMessageId));
+            commitMessages((prev) => prev.filter((m) => m.id !== herMessageId));
           } finally {
             if (explicitImageAbortRef.current === imgController) explicitImageAbortRef.current = null;
           }
@@ -820,24 +959,7 @@ export default function ChatClient() {
       });
       setRapportLevel(currentRapport);
 
-      const apiMessages = updatedMessages
-        .filter((m) => !m.is_deleted)
-        .map((m) => {
-          const cleanContent = m.content.replace(/\s*\[user reacted to this: [^\]]*\]/g, "");
-          const cleaned = { ...m, content: cleanContent };
-          if (cleaned.replyTo && cleaned.role === "user") {
-            const quotedLabel = cleaned.replyTo.role === "user" ? "the user" : "HER";
-            const quotedSnippet =
-              cleaned.replyTo.content.length > 120
-                ? cleaned.replyTo.content.slice(0, 120).trimEnd() + "…"
-                : cleaned.replyTo.content;
-            return {
-              ...cleaned,
-              content: `[replying to ${quotedLabel}: "${quotedSnippet}"]\n${cleaned.content}`,
-            };
-          }
-          return cleaned;
-        });
+      const apiMessages = buildApiChatMessages(updatedMessages);
 
       const recentReactions: string[] = [];
       for (const m of updatedMessages.slice(-10)) {
@@ -857,7 +979,7 @@ export default function ChatClient() {
       let responseModeInstruction: string | undefined;
       let antiRepetitionInstruction: string | undefined;
 
-      if (isAuthenticated) {
+      if (authed) {
         const patterns = analyzeInteractionPattern(updatedMessages);
         const timeSinceLast =
           updatedMessages.length >= 2
@@ -881,7 +1003,7 @@ export default function ChatClient() {
         }
 
         if (userMsgCount > 0 && userMsgCount % 10 === 0) {
-          saveInteractionPattern(userId, patterns).catch(() => {});
+          saveInteractionPattern(resolvedUserId, patterns).catch(() => {});
         }
       }
 
@@ -891,7 +1013,11 @@ export default function ChatClient() {
         ? `User sent a voice message. Reply warmly with emotional continuity.`
         : undefined;
 
+      let fullText = "";
+      let assistantInserted = false;
+
       try {
+        const chatFetchStart = performance.now();
         const res = await authFetch(
           "/api/chat?stream=true",
           {
@@ -901,9 +1027,9 @@ export default function ChatClient() {
               messages: apiMessages,
               mode: "default",
               rapportLevel: currentRapport,
-              memoryContext: memoryContext ?? undefined,
+              memoryContext: memoryContextRef.current ?? undefined,
               continuityContext:
-                [continuityContext, reactionContext, interactionContext, voiceEmotionContext]
+                [continuityContext, reactionContext, interactionContextRef.current, voiceEmotionContext]
                   .filter(Boolean)
                   .join("\n") || undefined,
               responseModeInstruction,
@@ -913,7 +1039,7 @@ export default function ChatClient() {
             }),
             signal: controller.signal,
           },
-          accessTokenRef.current
+          accessToken
         );
 
         if (!res.ok || !res.body) {
@@ -921,26 +1047,39 @@ export default function ChatClient() {
           throw new Error(errorText || "Failed to get a response");
         }
 
+        if (isInCall) {
+          recordCallChatServerHeaders(res.headers, performance.now() - chatFetchStart);
+        }
+
         setIsTyping(false);
         setIsStreaming(true);
 
-        setMessages((prev) => [
-          ...prev,
-          { id: herMessageId, role: "assistant", content: "", timestamp: Date.now() },
-        ]);
+        assistantInserted = true;
+        commitMessages((prev) => appendAssistantPlaceholder(prev, herMessageId, Date.now()));
         setForceScrollTrigger((n) => n + 1);
 
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
-        let fullText = "";
         let lastUiFlushAt = 0;
+        let sawFirstToken = false;
 
         while (true) {
           const { done, value } = await reader.read();
           if (done) break;
 
           const chunk = decoder.decode(value, { stream: true });
+          if (!sawFirstToken && chunk.length > 0) {
+            sawFirstToken = true;
+            if (isInCall) recordCallFirstToken();
+          }
           fullText += chunk;
+
+          // Keep messagesRef.current synchronously up-to-date on every chunk (zero React render!)
+          messagesRef.current = updateAssistantMessageContent(
+            messagesRef.current,
+            herMessageId,
+            fullText
+          );
 
           // Always feed TTS synchronously on every token for minimum TTFA
           if (phoneCall.isCallOpenRef.current) {
@@ -953,16 +1092,18 @@ export default function ChatClient() {
           const hideChatUpdates = phoneCall.isCallOpenRef.current && !phoneCall.isCallMinimizedRef.current;
           if (!hideChatUpdates || now - lastUiFlushAt >= 120) {
             lastUiFlushAt = now;
-            const textSoFar = fullText;
-            setMessages((prev) =>
-              prev.map((m) => (m.id === herMessageId ? { ...m, content: textSoFar } : m))
-            );
+            setMessages(messagesRef.current);
           }
         }
 
         const trailing = decoder.decode();
         if (trailing) {
           fullText += trailing;
+          messagesRef.current = updateAssistantMessageContent(
+            messagesRef.current,
+            herMessageId,
+            fullText
+          );
           if (phoneCall.isCallOpenRef.current) {
             phoneCall.voicePlayerRef.current.feedChunk(trailing);
           }
@@ -979,13 +1120,28 @@ export default function ChatClient() {
 
         logPipelineStage("Client Stream Consumer (Chunk Assembly Complete)", fullText);
 
-        setMessages((prev) =>
-          prev.map((m) => (m.id === herMessageId ? { ...m, content: fullText, timestamp: Date.now() } : m))
+        // Commit final assistant reply synchronously into BOTH messagesRef.current and React state
+        // BEFORE unlocking sendingRef so rapid Turn N+1 always sees Turn N's full assistant reply.
+        const finalMessages = commitMessages((prev) =>
+          updateAssistantMessageContent(prev, herMessageId, fullText, Date.now())
         );
         setRetryContent(null);
 
         const resolvedConvoId = await convoIdPromise;
-        persistAssistantMessage(resolvedConvoId, userId, fullText, herMessageId, undefined, refreshConversations);
+        // Persist assistant AFTER user message insert completes so DB ordering is always user -> assistant
+        userSavePromise
+          .then(() => {
+            activeConvoLastMessageAtRef.current = new Date().toISOString();
+            return persistAssistantMessage(
+              resolvedConvoId,
+              resolvedUserId,
+              fullText,
+              herMessageId,
+              undefined,
+              refreshConversations
+            );
+          })
+          .catch(() => {});
 
         // Voice note audio reply
         if (voiceNoteMeta?.isVoiceNote) {
@@ -1004,7 +1160,7 @@ export default function ChatClient() {
                   fileReader.readAsDataURL(audioBlob);
                 });
                 const durationSec = Math.max(2, Math.round(fullText.split(/\s+/).length * 0.38));
-                setMessages((prev) =>
+                commitMessages((prev) =>
                   prev.map((m) =>
                     m.id === herMessageId
                       ? { ...m, audioUrl, isVoiceNote: true, audioDuration: durationSec }
@@ -1012,9 +1168,10 @@ export default function ChatClient() {
                   )
                 );
                 if (resolvedConvoId) {
+                  await userSavePromise;
                   persistAssistantMessage(
                     resolvedConvoId,
-                    userId,
+                    resolvedUserId,
                     fullText,
                     herMessageId,
                     undefined,
@@ -1032,11 +1189,11 @@ export default function ChatClient() {
         }
 
         if (!phoneCall.isCallOpenRef.current) {
-          maybeHerReact(userMessage, fullText, handleReactionRef.current, accessTokenRef.current);
+          maybeHerReact(userMessage, fullText, handleReactionRef.current, accessToken);
         }
 
-        if (isAuthenticated && accessTokenRef.current) {
-          const recentCtx = updatedMessages
+        if (authed && accessToken) {
+          const recentCtx = finalMessages
             .slice(-6)
             .map((m) => `${m.role}: ${m.content.slice(0, 200)}`)
             .join("\n");
@@ -1054,28 +1211,28 @@ export default function ChatClient() {
                 agentReply: fullText,
               }),
             },
-            accessTokenRef.current
+            accessToken
           ).catch(() => {});
         }
 
         if (userMsgCount === 2 || (userMsgCount > 2 && userMsgCount % 4 === 0)) {
-          extractMemoryRef.current(updatedMessages);
+          extractMemoryRef.current(finalMessages);
         }
 
         const shouldExtractSignal =
-          isAuthenticated &&
-          accessTokenRef.current &&
+          authed &&
+          accessToken &&
           userMessage.content.trim().length >= 10 &&
           userMsgCount % 2 === 0;
         if (shouldExtractSignal) {
-          const recentForSignal = updatedMessages.slice(-10).map((m) => ({ role: m.role, content: m.content }));
+          const recentForSignal = finalMessages.slice(-10).map((m) => ({ role: m.role, content: m.content }));
           authFetch(
             "/api/interaction/extract",
             {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({
-                userId,
+                userId: resolvedUserId,
                 conversationId: resolvedConvoId,
                 messageId: herMessageId,
                 recentMessages: recentForSignal,
@@ -1083,19 +1240,19 @@ export default function ChatClient() {
                 latestHerResponse: fullText,
               }),
             },
-            accessTokenRef.current
+            accessToken
           )
-            .then((r) => r.json())
+            .then((r) => (r.ok ? r.json() : null))
             .then((data) => {
               if (data?.stored) {
                 const url =
-                  `/api/interaction?userId=${encodeURIComponent(userId)}` +
+                  `/api/interaction?userId=${encodeURIComponent(resolvedUserId)}` +
                   (resolvedConvoId ? `&conversationId=${encodeURIComponent(resolvedConvoId)}` : "");
-                authFetch(url, {}, accessTokenRef.current)
-                  .then((r) => r.json())
+                authFetch(url, {}, accessToken)
+                  .then((r) => (r.ok ? r.json() : null))
                   .then((d) => {
                     if (typeof d?.interactionContext === "string" || d?.interactionContext === null) {
-                      setInteractionContext(d.interactionContext);
+                      setInteractionContextSynced(d.interactionContext);
                     }
                   })
                   .catch(() => {});
@@ -1104,7 +1261,7 @@ export default function ChatClient() {
             .catch(() => {});
         }
 
-        if (isAuthenticated && accessTokenRef.current) {
+        if (authed && accessToken) {
           authFetch(
             "/api/memory/feedback",
             {
@@ -1112,7 +1269,7 @@ export default function ChatClient() {
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({ userMessage: userMessage.content, assistantMessage: fullText }),
             },
-            accessTokenRef.current
+            accessToken
           ).catch(() => {});
         }
 
@@ -1121,11 +1278,13 @@ export default function ChatClient() {
           const autoImageController = new AbortController();
           autoImageAbortRef.current = autoImageController;
           maybeAutoGenerateImage(
-            updatedMessages,
-            userId,
+            finalMessages,
+            resolvedUserId,
             resolvedConvoId,
-            accessTokenRef.current,
-            setMessages,
+            accessToken,
+            (updater) => {
+              commitMessages(updater);
+            },
             setForceScrollTrigger,
             refreshConversations,
             autoImageController.signal
@@ -1134,7 +1293,35 @@ export default function ChatClient() {
           });
         }
       } catch (err) {
-        if (err instanceof DOMException && err.name === "AbortError") return;
+        if (err instanceof DOMException && err.name === "AbortError") {
+          // On barge-in or Stop Generating, commit any partial reply already spoken so
+          // the next turn retains continuity, or cleanly remove an empty placeholder.
+          if (assistantInserted) {
+            const { messages: settled, committedText } = finalizeAbortedAssistantMessage(
+              messagesRef.current,
+              herMessageId,
+              fullText
+            );
+            commitMessages(settled);
+            if (committedText) {
+              convoIdPromise
+                .then(async (resolvedConvoId) => {
+                  await userSavePromise;
+                  activeConvoLastMessageAtRef.current = new Date().toISOString();
+                  return persistAssistantMessage(
+                    resolvedConvoId,
+                    resolvedUserId,
+                    committedText,
+                    herMessageId,
+                    undefined,
+                    refreshConversations
+                  );
+                })
+                .catch(() => {});
+            }
+          }
+          return;
+        }
         setError(err instanceof Error ? err.message : "something went wrong");
         setRetryContent({
           content: userMessage.content,
@@ -1144,21 +1331,48 @@ export default function ChatClient() {
           voiceEmotion: activeEmotion,
           existingUserMessage: userMessage,
         });
-        setMessages((prev) => prev.filter((m) => m.id !== herMessageId));
+        if (assistantInserted) {
+          commitMessages((prev) => prev.filter((m) => m.id !== herMessageId));
+        }
       } finally {
         setIsTyping(false);
         setIsStreaming(false);
         sendingRef.current = false;
         if (abortRef.current === controller) abortRef.current = null;
+
+        // If a barge-in voice transcript arrived right as the aborted turn was unwinding,
+        // flush it immediately so the user's spoken turn is never silently dropped.
+        const queuedVoice = pendingVoiceTurnRef.current;
+        if (queuedVoice) {
+          pendingVoiceTurnRef.current = null;
+          queueMicrotask(() => {
+            handleSendVoiceMessageRef.current(queuedVoice.text, queuedVoice.emotion);
+          });
+        }
       }
     },
-    [activeConvoId, refreshConversations, memoryContext, interactionContext, replyingTo, LOCAL_IMAGE, isAuthenticated, phoneCall]
+    [
+      commitMessages,
+      setActiveConvoIdSynced,
+      setInteractionContextSynced,
+      refreshConversations,
+      replyingTo,
+      LOCAL_IMAGE,
+      phoneCall,
+    ]
   );
 
   useEffect(() => {
     handleSendVoiceMessageRef.current = (text: string, emotion?: VoiceEmotion) => {
-      if (!text.trim() || sendingRef.current) return;
-      handleSend(text.trim(), undefined, undefined, emotion);
+      const trimmed = text.trim();
+      if (!trimmed) return;
+      if (sendingRef.current) {
+        // Queue the latest voice utterance and abort any in-flight stream so barge-in never drops a turn
+        pendingVoiceTurnRef.current = { text: trimmed, emotion };
+        abortRef.current?.abort();
+        return;
+      }
+      handleSend(trimmed, undefined, undefined, emotion);
     };
   }, [handleSend]);
 
@@ -1168,14 +1382,14 @@ export default function ChatClient() {
     setIsTyping(false);
     setIsStreaming(false);
     sendingRef.current = false;
-    setMessages((prev) => {
+    commitMessages((prev) => {
       const last = prev[prev.length - 1];
       if (last && last.role === "assistant" && (last.content.trim() === "" || last.isPlaceholder)) {
         return prev.slice(0, -1);
       }
       return prev;
     });
-  }, []);
+  }, [commitMessages]);
 
   const handleRetry = useCallback(() => {
     if (!retryContent || sendingRef.current) return;
@@ -1191,7 +1405,7 @@ export default function ChatClient() {
   const cancelReply = useCallback(() => setReplyingTo(null), []);
 
   const handleReaction = useCallback((messageId: string, emoji: string, reactor: "user" | "her") => {
-    setMessages((prev) => {
+    commitMessages((prev) => {
       const updated = prev.map((m) => {
         if (m.id !== messageId) return m;
         const reactions = { ...(m.reactions || {}) };
@@ -1210,7 +1424,7 @@ export default function ChatClient() {
       if (msg) saveReactionToSupabase(messageId, msg.reactions || {}).catch(() => {});
       return updated;
     });
-  }, []);
+  }, [commitMessages]);
   handleReactionRef.current = handleReaction;
 
   const handleEditMessage = useCallback(
@@ -1221,7 +1435,7 @@ export default function ChatClient() {
       const previousContent = msg.content;
       const previousEditedAt = msg.edited_at;
 
-      setMessages((prev) =>
+      commitMessages((prev) =>
         prev.map((m) =>
           m.id === messageId ? { ...m, content: newContent, edited_at: new Date().toISOString() } : m
         )
@@ -1232,14 +1446,14 @@ export default function ChatClient() {
       const userId = await getEffectiveUserId();
       const result = await editMessageInDB(messageId, userId, newContent);
       if (!result.ok && result.reason !== "supabase not configured") {
-        setMessages((prev) =>
+        commitMessages((prev) =>
           prev.map((m) =>
             m.id === messageId ? { ...m, content: previousContent, edited_at: previousEditedAt } : m
           )
         );
       }
     },
-    [isAuthenticated]
+    [isAuthenticated, commitMessages]
   );
 
   const handleDeleteMessage = useCallback(
@@ -1247,16 +1461,16 @@ export default function ChatClient() {
       const msg = messagesRef.current.find((m) => m.id === messageId);
       if (!msg || msg.role !== "user" || msg.is_deleted) return;
 
-      setMessages((prev) => prev.map((m) => (m.id === messageId ? { ...m, is_deleted: true } : m)));
+      commitMessages((prev) => prev.map((m) => (m.id === messageId ? { ...m, is_deleted: true } : m)));
       if (!isAuthenticated) return;
 
       const userId = await getEffectiveUserId();
       const result = await softDeleteMessageInDB(messageId, userId);
       if (!result.ok && result.reason !== "supabase not configured") {
-        setMessages((prev) => prev.map((m) => (m.id === messageId ? { ...m, is_deleted: false } : m)));
+        commitMessages((prev) => prev.map((m) => (m.id === messageId ? { ...m, is_deleted: false } : m)));
       }
     },
-    [isAuthenticated]
+    [isAuthenticated, commitMessages]
   );
 
   const handleClear = useCallback(() => {
@@ -1272,11 +1486,13 @@ export default function ChatClient() {
     phoneCall.setSpeakingMessageId(null);
     clearSession();
     clearActiveConversationId();
+    convoCoordinatorRef.current.reset();
     setActiveConvoId(null);
+    activeConvoLastMessageAtRef.current = null;
 
     const freshCopy = createSurfaceCopyBundle(rapportLevel);
     setSurfaceCopy(freshCopy);
-    setMessages([createGreeting(freshCopy.greeting)]);
+    commitMessages([createGreeting(freshCopy.greeting)]);
     setHasMoreMessages(false);
     setLoadingOlder(false);
     setError(null);
@@ -1286,7 +1502,7 @@ export default function ChatClient() {
     setReplyingTo(null);
     sendingRef.current = false;
     setSessionKey((k) => k + 1);
-  }, [rapportLevel, phoneCall]);
+  }, [rapportLevel, phoneCall, commitMessages]);
 
   const handleRenameConversation = useCallback(async (conversationId: string, title: string) => {
     const success = await updateConversationTitle(conversationId, title);
@@ -1305,16 +1521,18 @@ export default function ChatClient() {
         if (conversationId === activeConvoId) {
           clearSession();
           clearActiveConversationId();
+          convoCoordinatorRef.current.reset();
           setActiveConvoId(null);
+          activeConvoLastMessageAtRef.current = null;
           const freshCopy = createSurfaceCopyBundle(rapportLevel);
           setSurfaceCopy(freshCopy);
-          setMessages([createGreeting(freshCopy.greeting)]);
+          commitMessages([createGreeting(freshCopy.greeting)]);
           setError(null);
         }
       }
       return success;
     },
-    [activeConvoId, rapportLevel]
+    [activeConvoId, rapportLevel, commitMessages]
   );
 
   const handleImageDownload = useCallback((imageUrl: string) => {
@@ -1488,6 +1706,9 @@ export default function ChatClient() {
         isTranscribing={phoneCall.speechRec.isTranscribing}
         isMuted={phoneCall.isCallMuted}
         onToggleMute={phoneCall.toggleCallMute}
+        isEarShieldActive={phoneCall.isEarShieldActive}
+        onToggleEarShield={phoneCall.toggleEarShield}
+        onDisableEarShield={phoneCall.disableEarShield}
         userTranscript={phoneCall.speechRec.transcript}
         micPermission={phoneCall.speechRec.micPermission}
         errorMessage={combinedCallError}

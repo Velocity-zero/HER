@@ -4,26 +4,35 @@ import { useState, useRef, useEffect, useCallback, type MutableRefObject } from 
 import type { Message } from "@/lib/types";
 import { useVoicePlayer } from "@/lib/use-voice-player";
 import { useSpeechRecognition, type VoiceEmotion } from "@/lib/use-speech-recognition";
+import {
+  CallWakeLockController,
+  startProximitySensorIfSupported,
+} from "@/lib/call-wake-lock";
+import { resetCallLatencyTurn } from "@/lib/call-latency-profiler";
 
 interface UsePhoneCallOptions {
   messagesRef: MutableRefObject<Message[]>;
   abortRef: MutableRefObject<AbortController | null>;
   onVoiceTranscript: (text: string, emotion?: VoiceEmotion) => void;
+  onCallEnd?: () => void;
 }
 
 /**
  * usePhoneCall — Encapsulates Phone Call Mode lifecycle, minimize-to-pill state,
- * call duration timer, gapless VoicePlayer, lazy Silero VAD speech capture,
- * TTS connection warmup, and lossless acoustic barge-in.
+ * Screen Wake Lock (full-screen + minimized), progressive ProximitySensor + manual
+ * OLED ear-shield blackout, call duration timer, gapless VoicePlayer, lazy Silero VAD
+ * speech capture, TTS connection warmup, and lossless acoustic barge-in.
  */
 export function usePhoneCall({
   messagesRef,
   abortRef,
   onVoiceTranscript,
+  onCallEnd,
 }: UsePhoneCallOptions) {
   const [isCallOpen, setIsCallOpen] = useState(false);
   const [isCallMinimized, setIsCallMinimized] = useState(false);
   const [isCallMuted, setIsCallMuted] = useState(false);
+  const [isEarShieldActive, setIsEarShieldActive] = useState(false);
   const [callDuration, setCallDuration] = useState(0);
   const [callStatus, setCallStatus] = useState<"connecting" | "connected">("connecting");
   const [speakingMessageId, setSpeakingMessageId] = useState<string | null>(null);
@@ -33,11 +42,14 @@ export function usePhoneCall({
   const isCallMutedRef = useRef(false);
   const callGreetingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastDetectedVoiceEmotionRef = useRef<VoiceEmotion | undefined>(undefined);
+  const wakeLockRef = useRef<CallWakeLockController | null>(null);
 
   const onVoiceTranscriptRef = useRef(onVoiceTranscript);
+  const onCallEndRef = useRef(onCallEnd);
   useEffect(() => {
     onVoiceTranscriptRef.current = onVoiceTranscript;
-  }, [onVoiceTranscript]);
+    onCallEndRef.current = onCallEnd;
+  }, [onVoiceTranscript, onCallEnd]);
 
   // Call duration & brief connection ramp (persists cleanly while minimized!)
   useEffect(() => {
@@ -92,6 +104,54 @@ export function usePhoneCall({
     speechRecRef.current = speechRec;
   }, [speechRec]);
 
+  // Screen Wake Lock across active phone call (BOTH full-screen and minimized),
+  // auto re-acquiring on visibilitychange and keeping Web Audio alive mid-call.
+  useEffect(() => {
+    if (!isCallOpen) {
+      void wakeLockRef.current?.release();
+      return;
+    }
+
+    if (!wakeLockRef.current) {
+      wakeLockRef.current = new CallWakeLockController({
+        onVisibilityResume: () => {
+          voicePlayerRef.current.resumeIfNeeded();
+          speechRecRef.current.resumeAudioContext();
+        },
+      });
+    }
+
+    void wakeLockRef.current.acquire();
+
+    return () => {
+      void wakeLockRef.current?.release();
+    };
+  }, [isCallOpen]);
+
+  // Safe progressive enhancement: W3C ProximitySensor API auto-toggles OLED ear-shield
+  // when supported by the device/browser (zero fragile accelerometer/gyroscope hacks).
+  useEffect(() => {
+    if (!isCallOpen || isCallMinimized) return;
+    return startProximitySensorIfSupported((near) => {
+      setIsEarShieldActive(near);
+    });
+  }, [isCallOpen, isCallMinimized]);
+
+  const enableEarShield = useCallback(() => {
+    if (isCallOpenRef.current && !isCallMinimizedRef.current) {
+      setIsEarShieldActive(true);
+    }
+  }, []);
+
+  const disableEarShield = useCallback(() => {
+    setIsEarShieldActive(false);
+  }, []);
+
+  const toggleEarShield = useCallback(() => {
+    if (!isCallOpenRef.current || isCallMinimizedRef.current) return;
+    setIsEarShieldActive((prev) => !prev);
+  }, []);
+
   const endCall = useCallback(() => {
     if (callGreetingTimerRef.current) {
       clearTimeout(callGreetingTimerRef.current);
@@ -103,6 +163,7 @@ export function usePhoneCall({
     setIsCallOpen(false);
     setIsCallMinimized(false);
     setIsCallMuted(false);
+    setIsEarShieldActive(false);
     setCallDuration(0);
     setCallStatus("connecting");
     abortRef.current?.abort();
@@ -112,11 +173,15 @@ export function usePhoneCall({
     voicePlayerRef.current.stopSpeaking();
     voicePlayerRef.current.clearVoiceError();
     setSpeakingMessageId(null);
+    resetCallLatencyTurn();
+    void wakeLockRef.current?.release();
+    onCallEndRef.current?.();
   }, [abortRef]);
 
   const minimizeCall = useCallback(() => {
     isCallMinimizedRef.current = true;
     setIsCallMinimized(true);
+    setIsEarShieldActive(false);
   }, []);
 
   const expandCall = useCallback(() => {
@@ -168,6 +233,7 @@ export function usePhoneCall({
     isCallMutedRef.current = false;
     setIsCallMuted(false);
     setIsCallMinimized(false);
+    setIsEarShieldActive(false);
     setCallDuration(0);
     setCallStatus("connecting");
     setIsCallOpen(true);
@@ -199,13 +265,14 @@ export function usePhoneCall({
     setSpeakingMessageId(null);
   }, []);
 
-  // Cleanup greeting timer on unmount
+  // Cleanup greeting timer & wake lock on unmount
   useEffect(() => {
     return () => {
       if (callGreetingTimerRef.current) {
         clearTimeout(callGreetingTimerRef.current);
         callGreetingTimerRef.current = null;
       }
+      void wakeLockRef.current?.dispose();
     };
   }, []);
 
@@ -213,6 +280,7 @@ export function usePhoneCall({
     isCallOpen,
     isCallMinimized,
     isCallMuted,
+    isEarShieldActive,
     callDuration,
     callStatus,
     isCallOpenRef,
@@ -229,6 +297,9 @@ export function usePhoneCall({
     minimizeCall,
     expandCall,
     toggleCallMute,
+    enableEarShield,
+    disableEarShield,
+    toggleEarShield,
     interruptHerInCall,
     handleSpeakMessage,
     handleStopSpeak,

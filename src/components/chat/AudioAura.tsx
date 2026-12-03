@@ -17,6 +17,8 @@ interface AudioAuraProps {
   getMicBands?: () => AudioFrequencyBands;
   className?: string;
   size?: number;
+  /** Pauses canvas RAF rendering when hidden behind OLED ear-shield blackout */
+  paused?: boolean;
 }
 
 interface RGB {
@@ -134,6 +136,7 @@ export default function AudioAura({
   getMicBands,
   className = "",
   size = 300,
+  paused = false,
 }: AudioAuraProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const animFrameRef = useRef<number | null>(null);
@@ -149,6 +152,7 @@ export default function AudioAura({
   }, [state, getAudioBands, getMicBands]);
 
   useEffect(() => {
+    if (paused) return;
     const canvas = canvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext("2d");
@@ -351,7 +355,7 @@ export default function AudioAura({
         cancelAnimationFrame(animFrameRef.current);
       }
     };
-  }, [size]);
+  }, [size, paused]);
 
   return (
     <div

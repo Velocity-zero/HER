@@ -3,6 +3,7 @@
 import { useEffect, useState, useCallback, useRef } from "react";
 import {
   ChevronDown,
+  Ear,
   Mic,
   MicOff,
   PhoneOff,
@@ -36,6 +37,9 @@ export interface PhoneCallModalProps {
   isTranscribing: boolean;
   isMuted: boolean;
   onToggleMute: () => void;
+  isEarShieldActive: boolean;
+  onToggleEarShield: () => void;
+  onDisableEarShield: () => void;
   userTranscript: string;
   micPermission: MicPermissionState;
   errorMessage: string | null;
@@ -73,6 +77,9 @@ export default function PhoneCallModal({
   isTranscribing,
   isMuted,
   onToggleMute,
+  isEarShieldActive,
+  onToggleEarShield,
+  onDisableEarShield,
   userTranscript,
   micPermission,
   errorMessage,
@@ -83,10 +90,13 @@ export default function PhoneCallModal({
 }: PhoneCallModalProps) {
   const [showCaptions, setShowCaptions] = useState(true);
   const [hasSeenInterruptHint, setHasSeenInterruptHint] = useState(false);
+  const [earShieldHintVisible, setEarShieldHintVisible] = useState(false);
 
   const dialogRef = useRef<HTMLDivElement>(null);
   const muteRingRef = useRef<HTMLSpanElement>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
+  const earShieldHintTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastEarTapRef = useRef<{ time: number; x: number; y: number } | null>(null);
 
   const isBusyResponding = isTyping || isStreaming || isSynthesizingVoice;
 
@@ -137,9 +147,72 @@ export default function PhoneCallModal({
     }
   }, [isOpen, isPlayingVoice, hasSeenInterruptHint]);
 
+  // Show a faint low-brightness hint for 2 seconds when ear-shield activates, then fade to pure #000000 OLED black
+  useEffect(() => {
+    if (earShieldHintTimerRef.current) {
+      clearTimeout(earShieldHintTimerRef.current);
+      earShieldHintTimerRef.current = null;
+    }
+    if (!isEarShieldActive) {
+      lastEarTapRef.current = null;
+      return;
+    }
+    const showTimer = setTimeout(() => setEarShieldHintVisible(true), 0);
+    earShieldHintTimerRef.current = setTimeout(() => {
+      setEarShieldHintVisible(false);
+      earShieldHintTimerRef.current = null;
+    }, 2000);
+    return () => {
+      clearTimeout(showTimer);
+      if (earShieldHintTimerRef.current) {
+        clearTimeout(earShieldHintTimerRef.current);
+        earShieldHintTimerRef.current = null;
+      }
+    };
+  }, [isEarShieldActive]);
+
+  // Deliberate double-tap handler on OLED blackout overlay (absorbs accidental single cheek touches)
+  const handleEarShieldPointerUp = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      e.preventDefault();
+      e.stopPropagation();
+
+      // Ignore non-primary or multi-touch/palm contacts
+      if (!e.isPrimary) return;
+
+      const now = Date.now();
+      const prev = lastEarTapRef.current;
+      const x = e.clientX;
+      const y = e.clientY;
+
+      if (prev && now - prev.time <= 380 && Math.hypot(x - prev.x, y - prev.y) <= 80) {
+        lastEarTapRef.current = null;
+        if (earShieldHintTimerRef.current) {
+          clearTimeout(earShieldHintTimerRef.current);
+          earShieldHintTimerRef.current = null;
+        }
+        setEarShieldHintVisible(false);
+        onDisableEarShield();
+        return;
+      }
+
+      lastEarTapRef.current = { time: now, x, y };
+      // Briefly show the faint hint again on a single tap so the user knows how to wake
+      setEarShieldHintVisible(true);
+      if (earShieldHintTimerRef.current) {
+        clearTimeout(earShieldHintTimerRef.current);
+      }
+      earShieldHintTimerRef.current = setTimeout(() => {
+        setEarShieldHintVisible(false);
+        earShieldHintTimerRef.current = null;
+      }, 2000);
+    },
+    [onDisableEarShield]
+  );
+
   // Live hairline mic-level ring on Mute button (zero React re-renders; direct DOM transform)
   useEffect(() => {
-    if (!isOpen || isMinimized || isMuted) {
+    if (!isOpen || isMinimized || isMuted || isEarShieldActive) {
       if (muteRingRef.current) {
         muteRingRef.current.style.opacity = "0";
         muteRingRef.current.style.transform = "scale(1)";
@@ -161,7 +234,7 @@ export default function PhoneCallModal({
     };
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
-  }, [isOpen, isMinimized, isMuted, getMicVolume]);
+  }, [isOpen, isMinimized, isMuted, isEarShieldActive, getMicVolume]);
 
   // Focus management & Tab focus trap when full-screen dialog is active
   useEffect(() => {
@@ -197,9 +270,16 @@ export default function PhoneCallModal({
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
-        onMinimize();
+        if (isEarShieldActive) {
+          onDisableEarShield();
+        } else {
+          onMinimize();
+        }
         return;
       }
+
+      // While ear-shield is active, ignore other shortcuts so accidental presses can't trigger controls
+      if (isEarShieldActive) return;
 
       // Focus trap inside modal dialog
       if (e.key === "Tab" && dialogRef.current) {
@@ -236,6 +316,9 @@ export default function PhoneCallModal({
       } else if ((e.key === "c" || e.key === "C") && tag !== "INPUT" && tag !== "TEXTAREA") {
         e.preventDefault();
         setShowCaptions((prev) => !prev);
+      } else if ((e.key === "e" || e.key === "E") && tag !== "INPUT" && tag !== "TEXTAREA") {
+        e.preventDefault();
+        onToggleEarShield();
       } else if (e.key === "Enter" && isUserSpeaking && !isInteractive) {
         e.preventDefault();
         submitTranscript();
@@ -247,6 +330,9 @@ export default function PhoneCallModal({
   }, [
     isOpen,
     isMinimized,
+    isEarShieldActive,
+    onDisableEarShield,
+    onToggleEarShield,
     onMinimize,
     isPlayingVoice,
     isBusyResponding,
@@ -409,8 +495,17 @@ export default function PhoneCallModal({
           </div>
         </div>
 
-        {/* Right optical spacer keeps Satya dead-center */}
-        <div className="h-11 w-11" aria-hidden="true" />
+        {/* Right: Minimal Ear-Shield Blackout Toggle (OLED #000000 cheek guard, keeps dock clutter-free) */}
+        <button
+          type="button"
+          onClick={onToggleEarShield}
+          aria-pressed={isEarShieldActive}
+          title="Ear shield — dim screen for cheek guard (E)"
+          aria-label="Enable ear shield blackout mode"
+          className="flex h-11 w-11 items-center justify-center rounded-full border border-her-call-border bg-her-call-surface/75 text-her-call-ink/80 transition-all duration-200 hover:bg-her-call-surface-hover hover:text-her-call-ink active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-her-accent/50"
+        >
+          <Ear className="h-[18px] w-[18px]" strokeWidth={1.6} />
+        </button>
       </header>
 
       {/* ── Main Center Stage: AudioAura & Live Subtitles ── */}
@@ -483,6 +578,7 @@ export default function PhoneCallModal({
             getAudioBands={getVoiceBands}
             getMicBands={getMicBands}
             size={296}
+            paused={isEarShieldActive}
           />
           {isPlayingVoice && !hasSeenInterruptHint && (
             <span className="animate-fade-in pointer-events-none absolute -bottom-1 rounded-full border border-her-call-border bg-her-call-surface/85 px-3 py-1 text-[11px] font-light tracking-[0.04em] text-her-call-muted backdrop-blur-sm">
@@ -652,6 +748,44 @@ export default function PhoneCallModal({
           </span>
         </div>
       </footer>
+
+      {/* ── Pure-Black (#000000) OLED Ear-Shield / Cheek-Guard Overlay ── */}
+      {isEarShieldActive && (
+        <div
+          role="button"
+          tabIndex={0}
+          aria-label="Ear shield active — screen blacked out to prevent cheek touches. Double-tap to wake screen."
+          onPointerDown={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+          }}
+          onPointerUp={handleEarShieldPointerUp}
+          onClick={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+          }}
+          onTouchStart={(e) => {
+            e.stopPropagation();
+          }}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+          }}
+          className="fixed inset-0 z-[60] flex touch-none select-none flex-col items-center justify-center bg-[#000000] outline-none"
+          style={{ backgroundColor: "#000000" }}
+        >
+          <div
+            className={`pointer-events-none flex flex-col items-center gap-2 transition-opacity duration-700 ${
+              earShieldHintVisible ? "opacity-35" : "opacity-0"
+            }`}
+          >
+            <Ear className="h-5 w-5 text-white/70" strokeWidth={1.5} aria-hidden="true" />
+            <p className="text-[12px] font-light tracking-[0.08em] text-white/80">
+              double-tap to wake screen
+            </p>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

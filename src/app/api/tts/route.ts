@@ -6,13 +6,15 @@ import {
   processSpeechText,
   inferConversationalProsody,
 } from "@/lib/voice-styles";
-import { streamEdgeTTSDirect, warmEdgeTTSPool } from "@/lib/edge-tts-direct";
+import { streamEdgeTTSDirect, warmEdgeTTSPool, type EdgeTTSStreamMeta } from "@/lib/edge-tts-direct";
 import {
   streamGroqOrpheusSingleChunk,
   synthesizeGroqOrpheusTTS,
+  splitForOrpheus,
   SATYA_ORPHEUS_VOICE,
 } from "@/lib/groq-orpheus-tts";
 import { validateApiRequest, checkBodySize } from "@/lib/api-auth";
+import { logServerCallLatency } from "@/lib/call-latency-profiler";
 
 export { cleanTextForSpeech };
 
@@ -169,6 +171,7 @@ async function handleTTSRequest(
   req: NextRequest,
   params: TTSRequestParams
 ): Promise<Response> {
+  const reqStart = performance.now();
   const auth = await validateApiRequest(req);
   if (auth.error) return auth.error;
 
@@ -223,79 +226,96 @@ async function handleTTSRequest(
   }
 
   // 4. Primary ultra-fast engine: Groq Orpheus v1 English (`autumn`, ~300-500ms)
-  // For single-chunk spoken sentences (<=178 chars), stream directly without buffering the full WAV first.
-  const orpheusStreamRes = await streamGroqOrpheusSingleChunk(textToSynthesize, emotion);
-  if (orpheusStreamRes?.body) {
-    const reader = orpheusStreamRes.body.getReader();
-    const collected: Uint8Array[] = [];
-    const passThrough = new ReadableStream<Uint8Array>({
-      async start(controller) {
-        try {
-          while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            if (value && value.byteLength > 0) {
-              collected.push(value);
-              controller.enqueue(value);
+  // Single-chunk spoken sentences (<=178 chars) stream directly. Never double-attempt
+  // single-chunk sentences via synthesizeGroqOrpheusTTS if streaming already failed.
+  const orpheusChunks = splitForOrpheus(textToSynthesize);
+  if (orpheusChunks.length === 1) {
+    const orpheusStreamRes = await streamGroqOrpheusSingleChunk(textToSynthesize, emotion);
+    if (orpheusStreamRes?.body) {
+      logServerCallLatency("TTS", {
+        engine: "groq-orpheus-stream",
+        ttfbMs: Math.round(performance.now() - reqStart),
+        chars: textToSynthesize.length,
+        cache: "MISS",
+      });
+      const reader = orpheusStreamRes.body.getReader();
+      const collected: Uint8Array[] = [];
+      const passThrough = new ReadableStream<Uint8Array>({
+        async start(controller) {
+          try {
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              if (value && value.byteLength > 0) {
+                collected.push(value);
+                controller.enqueue(value);
+              }
             }
-          }
-          const totalLen = collected.reduce((acc, c) => acc + c.byteLength, 0);
-          if (totalLen > 44) {
-            const merged = new Uint8Array(totalLen);
-            let off = 0;
-            for (const c of collected) {
-              merged.set(c, off);
-              off += c.byteLength;
+            const totalLen = collected.reduce((acc, c) => acc + c.byteLength, 0);
+            if (totalLen > 44) {
+              const merged = new Uint8Array(totalLen);
+              let off = 0;
+              for (const c of collected) {
+                merged.set(c, off);
+                off += c.byteLength;
+              }
+              addToCache(cacheKey, {
+                buffer: merged,
+                contentType: "audio/wav",
+                engine: "groq-orpheus",
+                emotion,
+              });
             }
-            addToCache(cacheKey, {
-              buffer: merged,
-              contentType: "audio/wav",
-              engine: "groq-orpheus",
-              emotion,
-            });
+            controller.close();
+          } catch {
+            controller.close();
           }
-          controller.close();
-        } catch {
-          controller.close();
-        }
-      },
-      async cancel() {
-        await reader.cancel().catch(() => {});
-      },
-    });
-    return new Response(passThrough, {
-      status: 200,
-      headers: {
-        "Content-Type": "audio/wav",
-        "Cache-Control": "no-store",
-        "X-Audio-Cache": "MISS",
-        "X-TTS-Engine": "groq-orpheus-stream",
-        "X-TTS-Voice": SATYA_ORPHEUS_VOICE,
-        "X-TTS-Emotion": emotion,
-      },
-    });
-  }
-
-  const orpheusAudio = await synthesizeGroqOrpheusTTS(textToSynthesize, emotion);
-  if (orpheusAudio && orpheusAudio.byteLength > 0) {
-    addToCache(cacheKey, {
-      buffer: orpheusAudio,
-      contentType: "audio/wav",
-      engine: "groq-orpheus",
-      emotion,
-    });
-    return new Response(orpheusAudio as unknown as BodyInit, {
-      status: 200,
-      headers: {
-        "Content-Type": "audio/wav",
-        "Content-Length": String(orpheusAudio.byteLength),
-        "Cache-Control": "public, max-age=86400, stale-while-revalidate=604800",
-        "X-Audio-Cache": "MISS",
-        "X-TTS-Engine": "groq-orpheus",
-        "X-TTS-Voice": SATYA_ORPHEUS_VOICE,
-        "X-TTS-Emotion": emotion,
-      },
-    });
+        },
+        async cancel() {
+          await reader.cancel().catch(() => {});
+        },
+      });
+      return new Response(passThrough, {
+        status: 200,
+        headers: {
+          "Content-Type": "audio/wav",
+          "Cache-Control": "no-store",
+          "X-Audio-Cache": "MISS",
+          "X-TTS-Engine": "groq-orpheus-stream",
+          "X-TTS-Voice": SATYA_ORPHEUS_VOICE,
+          "X-TTS-Emotion": emotion,
+        },
+      });
+    }
+  } else if (orpheusChunks.length > 1) {
+    const orpheusAudio = await synthesizeGroqOrpheusTTS(textToSynthesize, emotion);
+    if (orpheusAudio && orpheusAudio.byteLength > 0) {
+      logServerCallLatency("TTS", {
+        engine: "groq-orpheus",
+        ttfbMs: Math.round(performance.now() - reqStart),
+        chars: textToSynthesize.length,
+        chunks: orpheusChunks.length,
+        cache: "MISS",
+      });
+      addToCache(cacheKey, {
+        buffer: orpheusAudio,
+        contentType: "audio/wav",
+        engine: "groq-orpheus",
+        emotion,
+      });
+      return new Response(orpheusAudio as unknown as BodyInit, {
+        status: 200,
+        headers: {
+          "Content-Type": "audio/wav",
+          "Content-Length": String(orpheusAudio.byteLength),
+          "Cache-Control": "public, max-age=86400, stale-while-revalidate=604800",
+          "X-Audio-Cache": "MISS",
+          "X-TTS-Engine": "groq-orpheus",
+          "X-TTS-Voice": SATYA_ORPHEUS_VOICE,
+          "X-TTS-Emotion": emotion,
+        },
+      });
+    }
   }
 
   // 5. Fallback progressive Edge Neural v2 stream & pull the FIRST chunk before returning HTTP 200
@@ -309,7 +329,12 @@ async function handleTTSRequest(
   };
 
   try {
-    let iterator = streamEdgeTTSDirect(textToSynthesize, voice, rate, pitch, volume, 18000)[
+    let edgeMeta: EdgeTTSStreamMeta | undefined;
+    const captureMeta = (meta: EdgeTTSStreamMeta) => {
+      edgeMeta = meta;
+    };
+
+    let iterator = streamEdgeTTSDirect(textToSynthesize, voice, rate, pitch, volume, 18000, captureMeta)[
       Symbol.asyncIterator
     ]();
     let first = await iterator.next();
@@ -317,7 +342,7 @@ async function handleTTSRequest(
     // Retry once immediately on transient handshake drop before first byte
     if (first.done || !first.value || first.value.byteLength === 0) {
       await iterator.return?.(undefined).catch(() => {});
-      iterator = streamEdgeTTSDirect(textToSynthesize, voice, rate, pitch, volume, 18000)[
+      iterator = streamEdgeTTSDirect(textToSynthesize, voice, rate, pitch, volume, 18000, captureMeta)[
         Symbol.asyncIterator
       ]();
       first = await iterator.next();
@@ -326,6 +351,16 @@ async function handleTTSRequest(
     if (!first.done && first.value && first.value.byteLength > 0) {
       const firstChunk = first.value;
       const collected: Uint8Array[] = [firstChunk];
+
+      logServerCallLatency("TTS", {
+        engine: "edge-neural-v2-stream",
+        ttfbMs: Math.round(performance.now() - reqStart),
+        edgeWarmSocket: edgeMeta?.usedWarmSocket ?? false,
+        edgeHandshakeMs: edgeMeta?.handshakeMs ?? -1,
+        edgeFirstByteMs: edgeMeta?.firstByteMs ?? -1,
+        chars: textToSynthesize.length,
+        cache: "MISS",
+      });
 
       const stream = new ReadableStream<Uint8Array>({
         async start(controller) {
@@ -378,6 +413,7 @@ async function handleTTSRequest(
           "X-TTS-Engine": "edge-neural-v2-stream",
           "X-TTS-Voice": voice,
           "X-TTS-Emotion": emotion,
+          "X-TTS-Edge-Warm": edgeMeta?.usedWarmSocket ? "hit" : "miss",
         },
       });
     }

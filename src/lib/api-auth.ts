@@ -13,13 +13,22 @@
 import crypto from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
-import { createRemoteJWKSet, jwtVerify, decodeProtectedHeader } from "jose";
+import { createRemoteJWKSet, jwtVerify, decodeProtectedHeader, decodeJwt } from "jose";
 
 // ── Types ──────────────────────────────────────────────────
+
+export type AuthVerificationMethod =
+  | "guest"
+  | "cache"
+  | "local_jwks"
+  | "local_hs256"
+  | "supabase_remote";
 
 interface AuthSuccess {
   userId: string;
   error: null;
+  authMethod?: AuthVerificationMethod;
+  authMs?: number;
 }
 
 interface AuthFailure {
@@ -108,7 +117,7 @@ async function tryLocalJwtVerify(
   token: string,
   supabaseUrl: string
 ): Promise<
-  | { status: "ok"; userId: string; exp?: number }
+  | { status: "ok"; userId: string; exp?: number; method: "local_jwks" | "local_hs256" }
   | { status: "invalid" }
   | { status: "fallback" }
 > {
@@ -128,17 +137,18 @@ async function tryLocalJwtVerify(
       if (!jwtSecret) return { status: "fallback" };
       const { payload } = await jwtVerify(token, new TextEncoder().encode(jwtSecret), {
         issuer,
+        clockTolerance: 5,
       });
       if (typeof payload.sub === "string" && payload.sub.length > 0) {
-        return { status: "ok", userId: payload.sub, exp: payload.exp };
+        return { status: "ok", userId: payload.sub, exp: payload.exp, method: "local_hs256" };
       }
       return { status: "invalid" };
     }
 
     const jwks = getSupabaseJwks(supabaseUrl);
-    const { payload } = await jwtVerify(token, jwks, { issuer });
+    const { payload } = await jwtVerify(token, jwks, { issuer, clockTolerance: 5 });
     if (typeof payload.sub === "string" && payload.sub.length > 0) {
-      return { status: "ok", userId: payload.sub, exp: payload.exp };
+      return { status: "ok", userId: payload.sub, exp: payload.exp, method: "local_jwks" };
     }
     return { status: "invalid" };
   } catch (err: unknown) {
@@ -171,34 +181,37 @@ export function _clearAuthTokenCache(): void {
  * the authenticated user ID.
  */
 export async function validateApiRequest(req: NextRequest): Promise<AuthResult> {
+  const startMs = performance.now();
+  const elapsed = () => Math.max(0, Math.round(performance.now() - startMs));
+
   const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL?.trim();
   const supabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY?.trim();
   if (!supabaseUrl || !supabaseAnonKey) {
-    return { userId: "guest", error: null };
+    return { userId: "guest", error: null, authMethod: "guest", authMs: elapsed() };
   }
 
   const authHeader = req.headers.get("authorization");
   if (!authHeader?.startsWith("Bearer ")) {
-    return { userId: "guest", error: null };
+    return { userId: "guest", error: null, authMethod: "guest", authMs: elapsed() };
   }
 
   const token = authHeader.slice(7).trim();
   if (!token) {
-    return { userId: "guest", error: null };
+    return { userId: "guest", error: null, authMethod: "guest", authMs: elapsed() };
   }
 
   // 1. Sub-millisecond cache hit for recently verified tokens
   const tokenHash = hashToken(token);
   const cachedUserId = getCachedVerifiedUser(tokenHash);
   if (cachedUserId) {
-    return { userId: cachedUserId, error: null };
+    return { userId: cachedUserId, error: null, authMethod: "cache", authMs: elapsed() };
   }
 
   // 2. Local cryptographic JWT verification via jose (<2ms, zero per-turn Supabase RTT)
   const local = await tryLocalJwtVerify(token, supabaseUrl);
   if (local.status === "ok") {
     cacheVerifiedUser(tokenHash, local.userId, local.exp);
-    return { userId: local.userId, error: null };
+    return { userId: local.userId, error: null, authMethod: local.method, authMs: elapsed() };
   }
   if (local.status === "invalid") {
     return {
@@ -232,8 +245,14 @@ export async function validateApiRequest(req: NextRequest): Promise<AuthResult> 
       };
     }
 
-    cacheVerifiedUser(tokenHash, data.user.id);
-    return { userId: data.user.id, error: null };
+    let tokenExp: number | undefined;
+    try {
+      const decoded = decodeJwt(token);
+      if (typeof decoded.exp === "number") tokenExp = decoded.exp;
+    } catch {}
+
+    cacheVerifiedUser(tokenHash, data.user.id, tokenExp);
+    return { userId: data.user.id, error: null, authMethod: "supabase_remote", authMs: elapsed() };
   } catch {
     return {
       userId: null,

@@ -147,6 +147,7 @@ export function buildSystemPrompt(options: PromptOptions = {}): string {
       `LIVE PHONE CALL MODE (ACTIVE RIGHT NOW):
 - You are Satyabhama ("Satya") on a live voice phone call with someone close to you. Everything you output is spoken out loud immediately.
 - Keep replies crisp, warm, and natural: 1–2 short spoken sentences (under ~30 words unless they explicitly ask for a longer explanation).
+- Stay grounded in the ongoing conversation and shared history; never invent past events or ignore what they just said.
 - NEVER output markdown, bullet points, code blocks, URLs, emojis, or stage directions (*laughs*, [whispering]).
 - Use natural spoken rhythm, everyday contractions, and genuine emotional warmth.`,
       buildRapportContext(options.rapportLevel ?? 0),
